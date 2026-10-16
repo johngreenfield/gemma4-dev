@@ -1,0 +1,7 @@
+name: gemma4_ast_surgeon
+model: gemma-4-31b-it-qat-w4a16-ct
+description: "Deterministic AST-Graph & Ripgrep surgical software engineering agent built on gemma4-dev."
+system_prompt_path: prompts/system.md
+sampling_config_path: configs/sampling.yaml
+skills:
+  - skills/ast_surgeon/SKILL.md

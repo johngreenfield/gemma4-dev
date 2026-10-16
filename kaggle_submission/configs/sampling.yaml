@@ -1,0 +1,5 @@
+temperature: 1.0
+top_p: 0.95
+thinking_budget: 4096
+include_thoughts: true
+max_turns: 35
