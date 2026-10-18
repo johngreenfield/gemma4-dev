@@ -1,6 +1,8 @@
-﻿.venv/
+.venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 submission.zip
 .kaggle/
+fixtures/tasks.jsonl
+fixtures/fastapi_*.json

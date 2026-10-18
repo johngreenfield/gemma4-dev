@@ -1,6 +1,6 @@
 ## Description:
 
-Use when designing, configuring, or implementing applications targeting the Google Gemma 4 model family. Covers model architecture selection (26B/12B/E2B/E4B), native Thinking Mode formatting, function calling schemas, multimodal audio/vision pipelines, and deployment reference patterns.
+Use when designing, configuring, or implementing applications targeting the Google Gemma 4 model family. Covers model architecture selection (31B/26B/12B/E4B/E2B), native Thinking Mode formatting, function calling schemas, multimodal audio/vision pipelines, and deployment reference patterns.
 
 This skill is ready for commercial/non-commercial use.
 
@@ -52,7 +52,7 @@ Mitigation: Keep immutable model and tokenizer revisions, keep trust_remote_code
 
 ## Skill Version(s):
 
-1.0.4 (source: server release evidence and openclaw metadata)
+2.0.0-dev (source: server release evidence and openclaw metadata)
 
 ## Ethical Considerations:
 

@@ -1,10 +1,10 @@
 ---
 name: gemma4-dev
-description: "Use when designing, configuring, or implementing applications targeting the Google Gemma 4 model family. Covers model architecture selection (26B/12B/E2B/E4B), native Thinking Mode formatting, function calling schemas, multimodal audio/vision pipelines, and deployment reference patterns."
+description: "Use when designing, configuring, or implementing applications targeting the Google Gemma 4 model family. Covers model architecture selection (31B/26B/12B/E4B/E2B), native Thinking Mode formatting, function calling schemas, multimodal audio/vision pipelines, and deployment reference patterns."
 license: MIT
 metadata:
   openclaw:
-    version: "1.0.4"
+    version: "2.0.0-dev"
     authors:
       - "John Greenfield"
       - "OpenClaw Team"
@@ -41,8 +41,9 @@ Select the exact Gemma 4 variant based on compute budget, input modality, and co
 
 | Model Tier | Checkpoint / Repo | Parameters / Architecture | Context Window | Supported Modalities | Ideal Target Environment |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Gemma 4 26B A4B** | `google/gemma-4-26B-A4B-it` | Mixture-of-Experts (4B active) | 256K tokens | Text, Image | Cloud / Workstation (high reasoning efficiency) |
+| **Gemma 4 31B QAT** | `google/gemma-4-31b-it-qat-w4a16-ct` | Dense (W4A16 Quantized Awareness Trained) | 32K–256K tokens | Text, Image | 4x L4 GPUs (~16–18 GB VRAM across cluster), vLLM `max_model_len=32768`, `tool_call_parser="gemma4"`, `reasoning_parser="gemma4"` |
 | **Gemma 4 31B** | `google/gemma-4-31B-it` | Dense | 256K tokens | Text, Image | High-VRAM Workstations / Enterprise Cloud |
+| **Gemma 4 26B A4B** | `google/gemma-4-26B-A4B-it` | Mixture-of-Experts (4B active) | 256K tokens | Text, Image | Cloud / Workstation (high reasoning efficiency) |
 | **Gemma 4 12B** | `google/gemma-4-12B-it` | Dense Multimodal | 256K tokens | Text, Image, Audio (Native) | Consumer GPUs (12GB+), Dev Workstations |
 | **Gemma 4 E4B** | `google/gemma-4-E4B-it` | Dense Mobile / Edge | 128K tokens | Text, Image, Audio (Native) | Edge servers, High-end Mobile / NPU |
 | **Gemma 4 E2B** | `google/gemma-4-E2B-it` | Dense Ultra-lightweight | 128K tokens | Text, Image, Audio (Native) | On-device, In-browser (ONNX / WebGPU) |

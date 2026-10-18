@@ -16,7 +16,12 @@ Helper scripts are located in `scripts/` relative to this skill directory:
    - Isolates `<thought>...</thought>` reasoning blocks from external tool calls and final responses.
    - Enforces fail-closed token stream termination to guarantee thought trace isolation.
 
-2. **AST Multigraph Queries**:
+2. **`ast_navigator.py`**:
+   - Extracts candidate symbols (identifiers, dotted paths, file paths) from bug descriptions.
+   - Resolves top candidate symbols against AST multigraphs using 4-tier matching.
+   - Extracts 1-hop caller/callee relationships from graph edges and formats compact (<120 line) surgical briefings.
+
+3. **AST Multigraph Queries**:
    - Query code structural relationships (calls, imports, inheritance) without loading entire source files into context.
    - Access nodes and edges to inspect symbol neighbors (`get_code_neighbors`).
 

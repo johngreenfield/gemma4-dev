@@ -1,9 +1,10 @@
 """
 Cross-OS Kaggle ADK Submission Packager for SWE-Gemma 4.
 
-Validates the agent configuration, normalizes line endings (CRLF -> LF),
-ensures POSIX paths within the zip archive, and packages submission.zip
-for the Gemma 4 Developer Agent competition.
+Validates the agent configuration, sampling parameters, evaluation limits,
+and sub-agent declarations against the official adk-submission schema.
+Normalizes line endings (CRLF -> LF), ensures POSIX paths within the zip archive,
+and packages submission.zip for the Gemma 4 Developer Agent competition.
 """
 
 import json
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from typing import Any, Dict, List, Optional, Set
 import zipfile
 
 try:
@@ -19,6 +21,82 @@ except ImportError:
     yaml = None
 
 REQUIRED_MODEL = "gemma-4-31b-it-qat-w4a16-ct"
+
+ALLOWED_SAMPLING_KEYS: Set[str] = {
+    "temperature",
+    "top_p",
+    "top_k",
+    "max_output_tokens",
+    "thinking_config",
+    "stop_sequences",
+    "candidate_count",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+}
+
+ALLOWED_THINKING_KEYS: Set[str] = {
+    "thinking_budget",
+    "include_thoughts",
+}
+
+
+def load_yaml_with_includes(yaml_path: Path) -> Any:
+    """
+    Loads a YAML file and validates all !include directives.
+    Raises ValueError if any !include target file does not exist.
+    """
+    if not yaml_path.exists():
+        raise ValueError(f"YAML file not found: {yaml_path}")
+
+    content = yaml_path.read_text(encoding="utf-8")
+    base_dir = yaml_path.parent
+
+    # Check for !include directives in text and ensure target files exist
+    include_pattern = re.compile(r"!include\s+([^\s\r\n]+)")
+    for match in include_pattern.finditer(content):
+        inc_rel = match.group(1).strip("'\"")
+        inc_target = (base_dir / inc_rel).resolve()
+        if not inc_target.exists():
+            raise ValueError(
+                f"!include file does not exist: '{inc_rel}' "
+                f"(referenced in {yaml_path.name}, resolved to {inc_target})"
+            )
+
+    if yaml is not None:
+        class IncludeLoader(yaml.SafeLoader):
+            pass
+
+        def include_constructor(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+            rel_path = loader.construct_scalar(node)
+            target = (base_dir / rel_path).resolve()
+            if not target.exists():
+                raise ValueError(
+                    f"!include file does not exist: '{rel_path}' (resolved to {target})"
+                )
+            if target.suffix.lower() in [".yaml", ".yml"]:
+                return load_yaml_with_includes(target)
+            return target.read_text(encoding="utf-8")
+
+        IncludeLoader.add_constructor("!include", include_constructor)
+        try:
+            return yaml.load(content, Loader=IncludeLoader)
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            raise ValueError(f"Failed to parse YAML file {yaml_path}: {e}") from e
+    else:
+        # Fallback dictionary extraction if pyyaml is unavailable
+        data: Dict[str, Any] = {}
+        for line in content.splitlines():
+            line_strip = line.strip()
+            if ":" in line_strip and not line_strip.startswith("#"):
+                k, v = line_strip.split(":", 1)
+                k = k.strip()
+                v = v.strip().strip("'\"")
+                if k:
+                    data[k] = v
+        return data
 
 
 def validate_yaml_model(yaml_path: Path) -> str:
@@ -29,18 +107,13 @@ def validate_yaml_model(yaml_path: Path) -> str:
     if not yaml_path.exists():
         raise ValueError(f"YAML file not found: {yaml_path}")
 
-    content = yaml_path.read_text(encoding="utf-8")
+    data = load_yaml_with_includes(yaml_path)
     model_name = None
 
-    if yaml is not None:
-        try:
-            data = yaml.safe_load(content)
-            if isinstance(data, dict):
-                model_name = data.get("model")
-        except Exception as e:
-            raise ValueError(f"Failed to parse YAML file {yaml_path}: {e}") from e
+    if isinstance(data, dict):
+        model_name = data.get("model")
     else:
-        # Fallback regex extraction if PyYAML is not available
+        content = yaml_path.read_text(encoding="utf-8")
         match = re.search(r"^\s*model:\s*['\"]?([^'\"\s\r\n]+)['\"]?", content, re.MULTILINE)
         if match:
             model_name = match.group(1).strip()
@@ -54,16 +127,78 @@ def validate_yaml_model(yaml_path: Path) -> str:
     return model_name
 
 
-def validate_model_declarations(submission_dir: Path) -> None:
+def validate_sampling_config(sampling_yaml: Path) -> None:
     """
-    Validates agent.yaml and any sub_agents/*.yaml in the submission source directory.
+    Validates that configs/sampling.yaml strictly adheres to GenerationConstraints.
+    Rejects max_turns, which must be declared in eval_config.yaml.
+    """
+    if not sampling_yaml.exists():
+        raise ValueError(f"Sampling config not found at {sampling_yaml}")
+
+    data = load_yaml_with_includes(sampling_yaml)
+    if not isinstance(data, dict):
+        raise ValueError(f"Sampling config at {sampling_yaml} must be a dictionary")
+
+    if "max_turns" in data:
+        raise ValueError(
+            f"{sampling_yaml.name} contains 'max_turns'. "
+            f"'max_turns' belongs in eval_config.yaml, not in sampling.yaml."
+        )
+
+    for key, val in data.items():
+        if key not in ALLOWED_SAMPLING_KEYS:
+            raise ValueError(
+                f"Invalid key '{key}' in {sampling_yaml.name}. "
+                f"Allowed GenerationConstraints keys: {sorted(ALLOWED_SAMPLING_KEYS)}"
+            )
+        if key == "thinking_config" and isinstance(val, dict):
+            for tkey in val.keys():
+                if tkey not in ALLOWED_THINKING_KEYS:
+                    raise ValueError(
+                        f"Invalid key '{tkey}' in thinking_config. "
+                        f"Allowed keys: {sorted(ALLOWED_THINKING_KEYS)}"
+                    )
+
+
+def validate_eval_config(eval_yaml: Path) -> None:
+    """
+    Validates that eval_config.yaml exists and defines required evaluation limits.
+    """
+    if not eval_yaml.exists():
+        raise ValueError(f"Required eval_config.yaml not found at {eval_yaml}")
+
+    data = load_yaml_with_includes(eval_yaml)
+    if not isinstance(data, dict) or "evaluation" not in data:
+        raise ValueError(f"eval_config.yaml must declare a top-level 'evaluation' dictionary")
+
+    eval_dict = data["evaluation"]
+    if not isinstance(eval_dict, dict):
+        raise ValueError(f"'evaluation' in eval_config.yaml must be a dictionary")
+
+    required_keys = {"timeout_seconds", "max_tool_calls", "max_time_minutes", "max_turns"}
+    missing = required_keys - set(eval_dict.keys())
+    if missing:
+        raise ValueError(f"eval_config.yaml missing evaluation keys: {sorted(missing)}")
+
+
+def validate_submission_bundle(submission_dir: Path) -> None:
+    """
+    Performs full schema and file validation across the entire submission bundle.
     """
     agent_yaml = submission_dir / "agent.yaml"
     if not agent_yaml.exists():
         raise ValueError(f"Missing required agent.yaml at {agent_yaml}")
-
     validate_yaml_model(agent_yaml)
 
+    # Validate sampling config
+    sampling_yaml = submission_dir / "configs" / "sampling.yaml"
+    validate_sampling_config(sampling_yaml)
+
+    # Validate evaluation config
+    eval_yaml = submission_dir / "eval_config.yaml"
+    validate_eval_config(eval_yaml)
+
+    # Validate sub_agents/*.yaml
     sub_agents_dir = submission_dir / "sub_agents"
     if sub_agents_dir.exists() and sub_agents_dir.is_dir():
         for sub_agent_file in sorted(sub_agents_dir.glob("*.y*ml")):
@@ -78,16 +213,17 @@ def normalize_line_endings(data: bytes) -> bytes:
 
 
 def build_submission(
-    repo_root: Path = None,
-    submission_dir: Path = None,
-    output_zip: Path = None,
+    repo_root: Optional[Path] = None,
+    submission_dir: Optional[Path] = None,
+    output_zip: Optional[Path] = None,
 ) -> Path:
     """
     Packages the Kaggle ADK submission bundle into a zip file with:
-    1. Model declaration validation against REQUIRED_MODEL.
-    2. Helper scripts injected into skills/ast_surgeon/scripts/.
-    3. Normalization of all line endings to LF (zero \\r\\n bytes).
-    4. POSIX normalized forward-slash archive paths.
+    1. Comprehensive model, sampling, and eval validation.
+    2. Resolution and verification of all !include directives.
+    3. Helper scripts (stream_parser.py, ast_navigator.py) bundled into skills/ast_surgeon/scripts/.
+    4. Normalization of all line endings to LF (zero \\r\\n bytes).
+    5. POSIX normalized forward-slash archive paths.
     """
     if repo_root is None:
         repo_root = Path(__file__).resolve().parent.parent
@@ -101,13 +237,11 @@ def build_submission(
     if not submission_dir.exists():
         raise ValueError(f"Submission directory does not exist: {submission_dir}")
 
-    # Step 1: Validate model declarations
-    validate_model_declarations(submission_dir)
+    # Validate entire submission bundle
+    validate_submission_bundle(submission_dir)
 
-    # Step 2: Build zip archive
     output_zip.parent.mkdir(parents=True, exist_ok=True)
-
-    archived_files = set()
+    archived_files: Set[str] = set()
 
     with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         # Package everything under submission_dir
@@ -119,15 +253,18 @@ def build_submission(
                 zf.writestr(rel_posix, clean_bytes)
                 archived_files.add(rel_posix)
 
-        # Inoculate helper scripts from repo scripts/ into skills/ast_surgeon/scripts/
+        # Ensure helper scripts from repo scripts/ are in skills/ast_surgeon/scripts/
         scripts_dir = repo_root / "scripts"
-        stream_parser_src = scripts_dir / "stream_parser.py"
-        if stream_parser_src.exists():
-            target_arcname = "skills/ast_surgeon/scripts/stream_parser.py"
-            raw_bytes = stream_parser_src.read_bytes()
-            clean_bytes = normalize_line_endings(raw_bytes)
-            zf.writestr(target_arcname, clean_bytes)
-            archived_files.add(target_arcname)
+        bundled_scripts = ["stream_parser.py", "ast_navigator.py"]
+        for script_name in bundled_scripts:
+            target_arcname = f"skills/ast_surgeon/scripts/{script_name}"
+            if target_arcname not in archived_files:
+                script_src = scripts_dir / script_name
+                if script_src.exists():
+                    raw_bytes = script_src.read_bytes()
+                    clean_bytes = normalize_line_endings(raw_bytes)
+                    zf.writestr(target_arcname, clean_bytes)
+                    archived_files.add(target_arcname)
 
     return output_zip
 
@@ -141,7 +278,7 @@ def main():
         print(f"Successfully packaged {built_zip.name} ({built_zip.stat().st_size} bytes)")
         with zipfile.ZipFile(built_zip, "r") as zf:
             print("Archive contents:")
-            for info in zf.infolist():
+            for info in sorted(zf.infolist(), key=lambda x: x.filename):
                 print(f"  - {info.filename} ({info.file_size} bytes)")
     except Exception as e:
         print(f"Error during submission build: {e}", file=sys.stderr)
