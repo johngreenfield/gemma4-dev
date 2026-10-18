@@ -39,8 +39,8 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertEqual(normalize_line_endings(crlf_bytes), expected)
         self.assertEqual(normalize_line_endings(expected), expected)
 
-    def test_build_submission_structure_and_paths(self):
-        """Verify submission.zip generation, member presence, and POSIX path formatting."""
+    def test_build_submission_streamlined_v1_2(self):
+        """Verify v1.2 streamlined submission produces ultra-clean single-agent archive."""
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_zip = Path(temp_dir) / "test_submission.zip"
             built_path = build_submission(
@@ -63,17 +63,12 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         f"Archive member contains Windows backslash: {name}",
                     )
 
-                # Required files in submission bundle
+                # Required core files in v1.2 submission bundle
                 expected_members = [
                     "agent.yaml",
                     "eval_config.yaml",
                     "configs/sampling.yaml",
                     "prompts/system.md",
-                    "prompts/analyzer.md",
-                    "sub_agents/code_analyzer.yaml",
-                    "skills/ast_surgeon/SKILL.md",
-                    "skills/ast_surgeon/scripts/stream_parser.py",
-                    "skills/ast_surgeon/scripts/ast_navigator.py",
                 ]
 
                 for expected in expected_members:
@@ -81,6 +76,17 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         expected,
                         namelist,
                         f"Expected file missing from zip archive: {expected}",
+                    )
+
+                # Skills and sub_agents should NOT be packaged in single-agent mode
+                for name in namelist:
+                    self.assertFalse(
+                        name.startswith("skills/"),
+                        f"Single-agent archive should not contain skills/: {name}",
+                    )
+                    self.assertFalse(
+                        name.startswith("sub_agents/"),
+                        f"Single-agent archive should not contain sub_agents/: {name}",
                     )
 
                 # Zero CRLF line endings allowed in any packaged file
@@ -91,6 +97,43 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         file_bytes,
                         f"CRLF bytes detected in packaged file: {name}",
                     )
+
+    def test_build_submission_with_declared_skills_and_subagents(self):
+        """Verify skills and subagents are packaged when explicitly declared in agent.yaml."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_sub_dir = Path(temp_dir) / "kaggle_submission"
+            shutil.copytree(self.submission_dir, temp_sub_dir)
+
+            # Re-enable skills and subagents in agent.yaml
+            multi_agent_yaml = f"""name: gemma4_multi
+model: {REQUIRED_MODEL}
+instruction: !include prompts/system.md
+tools:
+  - run_command
+  - read_file
+  - edit_file
+  - agent_tool:
+      config_path: sub_agents/code_analyzer.yaml
+skills:
+  - skills/ast_surgeon
+generate_content_config: !include configs/sampling.yaml
+"""
+            (temp_sub_dir / "agent.yaml").write_text(multi_agent_yaml, encoding="utf-8")
+
+            output_zip = Path(temp_dir) / "multi_submission.zip"
+            built_path = build_submission(
+                repo_root=self.repo_root,
+                submission_dir=temp_sub_dir,
+                output_zip=output_zip,
+            )
+
+            with zipfile.ZipFile(built_path, "r") as zf:
+                namelist = zf.namelist()
+                self.assertIn("skills/ast_surgeon/SKILL.md", namelist)
+                self.assertIn("skills/ast_surgeon/scripts/stream_parser.py", namelist)
+                self.assertIn("skills/ast_surgeon/scripts/ast_navigator.py", namelist)
+                self.assertIn("sub_agents/code_analyzer.yaml", namelist)
+                self.assertIn("prompts/analyzer.md", namelist)
 
     def test_include_target_resolution(self):
         """Verify !include directive resolves existing files and rejects missing ones."""
@@ -118,15 +161,15 @@ class TestBuildKaggleSubmission(unittest.TestCase):
             temp_path = Path(temp_dir)
             eval_yaml = temp_path / "eval_config.yaml"
 
-            # Valid
+            # Valid v1.2 config
             eval_yaml.write_text(
-                "evaluation:\n  timeout_seconds: 120\n  max_tool_calls: 35\n  max_time_minutes: 5\n  max_turns: 45\n",
+                "evaluation:\n  timeout_seconds: 240\n  max_tool_calls: 28\n  max_time_minutes: 8\n  max_turns: 40\n",
                 encoding="utf-8",
             )
             validate_eval_config(eval_yaml)
 
             # Missing required field
-            eval_yaml.write_text("evaluation:\n  timeout_seconds: 120\n", encoding="utf-8")
+            eval_yaml.write_text("evaluation:\n  timeout_seconds: 240\n", encoding="utf-8")
             with self.assertRaises(ValueError) as ctx:
                 validate_eval_config(eval_yaml)
             self.assertIn("missing evaluation keys", str(ctx.exception))
@@ -137,7 +180,7 @@ class TestBuildKaggleSubmission(unittest.TestCase):
             temp_path = Path(temp_dir)
             sampling_yaml = temp_path / "sampling.yaml"
             sampling_yaml.write_text(
-                "temperature: 0.2\nmax_turns: 35\n",
+                "temperature: 1.0\nmax_turns: 40\n",
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError) as ctx:

@@ -5,6 +5,10 @@ Validates the agent configuration, sampling parameters, evaluation limits,
 and sub-agent declarations against the official adk-submission schema.
 Normalizes line endings (CRLF -> LF), ensures POSIX paths within the zip archive,
 and packages submission.zip for the Gemma 4 Developer Agent competition.
+
+Supports both:
+1. Streamlined Single-Agent Mode (no skills or subagents in archive).
+2. Multi-Agent / Skill-Augmented Mode (packages declared skills and subagents).
 """
 
 import json
@@ -198,7 +202,7 @@ def validate_submission_bundle(submission_dir: Path) -> None:
     eval_yaml = submission_dir / "eval_config.yaml"
     validate_eval_config(eval_yaml)
 
-    # Validate sub_agents/*.yaml
+    # Validate sub_agents/*.yaml if directory exists
     sub_agents_dir = submission_dir / "sub_agents"
     if sub_agents_dir.exists() and sub_agents_dir.is_dir():
         for sub_agent_file in sorted(sub_agents_dir.glob("*.y*ml")):
@@ -221,9 +225,10 @@ def build_submission(
     Packages the Kaggle ADK submission bundle into a zip file with:
     1. Comprehensive model, sampling, and eval validation.
     2. Resolution and verification of all !include directives.
-    3. Helper scripts (stream_parser.py, ast_navigator.py) bundled into skills/ast_surgeon/scripts/.
-    4. Normalization of all line endings to LF (zero \\r\\n bytes).
-    5. POSIX normalized forward-slash archive paths.
+    3. Conditional packaging: skills/ and sub_agents/ are only packaged if declared in agent.yaml.
+    4. Helper scripts (stream_parser.py, ast_navigator.py) bundled if skills/ast_surgeon is declared.
+    5. Normalization of all line endings to LF (zero \\r\\n bytes).
+    6. POSIX normalized forward-slash archive paths.
     """
     if repo_root is None:
         repo_root = Path(__file__).resolve().parent.parent
@@ -240,31 +245,58 @@ def build_submission(
     # Validate entire submission bundle
     validate_submission_bundle(submission_dir)
 
+    agent_data = load_yaml_with_includes(submission_dir / "agent.yaml")
+    if not isinstance(agent_data, dict):
+        agent_data = {}
+
+    declared_skills = set(agent_data.get("skills") or [])
+    tools_list = agent_data.get("tools") or []
+    has_sub_agents = any(isinstance(t, dict) and "agent_tool" in t for t in tools_list)
+
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     archived_files: Set[str] = set()
 
     with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        # Package everything under submission_dir
+        # Package files under submission_dir
         for file_path in sorted(submission_dir.rglob("*")):
             if file_path.is_file():
                 rel_posix = file_path.relative_to(submission_dir).as_posix().replace("\\", "/")
+
+                # If file is under skills/, only package if its skill is declared in agent.yaml
+                if rel_posix.startswith("skills/"):
+                    if not any(
+                        rel_posix.startswith(skill.rstrip("/") + "/") or rel_posix == skill
+                        for skill in declared_skills
+                    ):
+                        continue
+
+                # If file is under sub_agents/, only package if agent_tool is in tools
+                if rel_posix.startswith("sub_agents/"):
+                    if not has_sub_agents:
+                        continue
+
+                # If analyzer prompt, only package if sub_agents are active
+                if rel_posix == "prompts/analyzer.md" and not has_sub_agents:
+                    continue
+
                 raw_bytes = file_path.read_bytes()
                 clean_bytes = normalize_line_endings(raw_bytes)
                 zf.writestr(rel_posix, clean_bytes)
                 archived_files.add(rel_posix)
 
-        # Ensure helper scripts from repo scripts/ are in skills/ast_surgeon/scripts/
-        scripts_dir = repo_root / "scripts"
-        bundled_scripts = ["stream_parser.py", "ast_navigator.py"]
-        for script_name in bundled_scripts:
-            target_arcname = f"skills/ast_surgeon/scripts/{script_name}"
-            if target_arcname not in archived_files:
-                script_src = scripts_dir / script_name
-                if script_src.exists():
-                    raw_bytes = script_src.read_bytes()
-                    clean_bytes = normalize_line_endings(raw_bytes)
-                    zf.writestr(target_arcname, clean_bytes)
-                    archived_files.add(target_arcname)
+        # Helper scripts injection: only if skills/ast_surgeon is declared
+        if any("ast_surgeon" in skill for skill in declared_skills):
+            scripts_dir = repo_root / "scripts"
+            bundled_scripts = ["stream_parser.py", "ast_navigator.py"]
+            for script_name in bundled_scripts:
+                target_arcname = f"skills/ast_surgeon/scripts/{script_name}"
+                if target_arcname not in archived_files:
+                    script_src = scripts_dir / script_name
+                    if script_src.exists():
+                        raw_bytes = script_src.read_bytes()
+                        clean_bytes = normalize_line_endings(raw_bytes)
+                        zf.writestr(target_arcname, clean_bytes)
+                        archived_files.add(target_arcname)
 
     return output_zip
 
