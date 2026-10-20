@@ -6,3 +6,8 @@ submission.zip
 .kaggle/
 fixtures/tasks.jsonl
 fixtures/fastapi_*.json
+data/
+results/
+*.tgz
+*.npz
+*.parquet

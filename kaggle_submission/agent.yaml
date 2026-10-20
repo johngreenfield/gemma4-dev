@@ -1,6 +1,6 @@
 name: gemma4_ast_surgeon
 model: gemma-4-31b-it-qat-w4a16-ct
-description: "Streamlined surgical software engineering agent calibrated for 4x L4 runtime budgets."
+description: "Fast-triage AST-Graph surgical software engineering agent calibrated for 4x L4 throughput."
 instruction: !include prompts/system.md
 tools:
   - run_command
@@ -10,4 +10,6 @@ tools:
   - get_status
   - submit_patch
   - get_code_neighbors
+  - search_similar_code
+  - get_code_subgraph
 generate_content_config: !include configs/sampling.yaml
