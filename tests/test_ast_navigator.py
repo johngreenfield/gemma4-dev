@@ -1,5 +1,5 @@
 """
-Unit tests for the AST Navigator tool.
+Unit tests for the AST Navigator tool (v2 Hybrid AST Scorer).
 """
 
 import json
@@ -51,6 +51,28 @@ class TestAstNavigator(unittest.TestCase):
         self.assertNotIn("when", [s.lower() for s in symbols])
         self.assertNotIn("in", [s.lower() for s in symbols])
 
+    def test_extract_candidate_symbols_advanced(self):
+        """Verify extraction of backtick assignments, decorators, errors, and parameters."""
+        problem = (
+            "Fix underscore headers when `convert_underscores=True` in fastapi/routing.py. "
+            "Also add support for `@app.vibe()` and handle `NetrcParseError` when "
+            "calling `get_proxy(no_proxy='localhost')` with soft_wrap=True."
+        )
+        symbols = extract_candidate_symbols(problem)
+
+        self.assertIn("convert_underscores=True", symbols)
+        self.assertIn("convert_underscores", symbols)
+        self.assertIn("fastapi/routing.py", symbols)
+        self.assertIn("fastapi.routing", symbols)
+        self.assertIn("routing", symbols)
+        self.assertIn("@app.vibe", symbols)
+        self.assertIn("app.vibe", symbols)
+        self.assertIn("vibe", symbols)
+        self.assertIn("NetrcParseError", symbols)
+        self.assertIn("get_proxy", symbols)
+        self.assertIn("soft_wrap", symbols)
+        self.assertIn("localhost", symbols)
+
     def test_resolve_nodes_mock_graph(self):
         """Verify 4-tier node resolution and 1-hop calls neighbors on mock graph."""
         query = ["APIRoute"]
@@ -62,6 +84,49 @@ class TestAstNavigator(unittest.TestCase):
 
         api_route_node = next(n for n in resolved if n["id"] == "fastapi.routing:APIRoute")
         self.assertIn("fastapi.routing:APIRoute.get_route_handler", api_route_node["callers"])
+
+    def test_resolve_nodes_hybrid_bm25_source_text(self):
+        """Verify rare-token source text matching identifies node by function body content."""
+        custom_graph = {
+            "nodes": [
+                {
+                    "id": "app.utils.request_params_to_args",
+                    "name": "request_params_to_args",
+                    "text": "def request_params_to_args(req):\n    if convert_underscores:\n        return clean_headers()",
+                },
+                {
+                    "id": "app.utils.other_func",
+                    "name": "other_func",
+                    "text": "def other_func():\n    return 42",
+                },
+            ],
+            "edges": [],
+        }
+        resolved = resolve_nodes_in_graph(custom_graph, ["convert_underscores"], top_k=2)
+        self.assertGreaterEqual(len(resolved), 1)
+        self.assertEqual(resolved[0]["id"], "app.utils.request_params_to_args")
+
+    def test_resolve_nodes_implementation_priority_over_tests(self):
+        """Verify implementation nodes are ranked before test nodes."""
+        graph_with_tests = {
+            "nodes": [
+                {
+                    "id": "tests.test_routing.test_api_route",
+                    "name": "test_api_route",
+                    "text": "def test_api_route():\n    assert APIRoute()",
+                },
+                {
+                    "id": "fastapi.routing.APIRoute",
+                    "name": "APIRoute",
+                    "text": "class APIRoute:\n    pass",
+                },
+            ],
+            "edges": [],
+        }
+        resolved = resolve_nodes_in_graph(graph_with_tests, ["APIRoute"], top_k=2)
+        self.assertEqual(len(resolved), 2)
+        self.assertEqual(resolved[0]["id"], "fastapi.routing.APIRoute")
+        self.assertEqual(resolved[1]["id"], "tests.test_routing.test_api_route")
 
     def test_format_surgical_briefing(self):
         """Verify markdown output constraints and structure."""
