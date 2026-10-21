@@ -185,6 +185,27 @@ def validate_eval_config(eval_yaml: Path) -> None:
         raise ValueError(f"eval_config.yaml missing evaluation keys: {sorted(missing)}")
 
 
+def validate_prompt_template_safety(prompt_text: str) -> None:
+    """
+    Validates that a prompt template contains no unintended curly braces.
+    Google ADK interpolates {variable} patterns in instruction strings against session.state.
+    Only explicit placeholders '{problem_description}' and '{hints}' are permitted.
+    Raises ValueError if any other '{' or '}' is present in the prompt.
+    """
+    allowed_placeholders = ["{problem_description}", "{hints}"]
+    sanitized = prompt_text
+    for placeholder in allowed_placeholders:
+        sanitized = sanitized.replace(placeholder, "")
+
+    if "{" in sanitized or "}" in sanitized:
+        matches = re.findall(r"\{[^{}]*\}|\{|\}", sanitized)
+        raise ValueError(
+            f"Unsafe curly brace(s) detected in prompt template: {matches[:5]}. "
+            f"Google ADK attempts to interpolate {{variable}} patterns against session.state, "
+            f"causing runtime crashes. Only {allowed_placeholders} are permitted."
+        )
+
+
 def validate_submission_bundle(submission_dir: Path) -> None:
     """
     Performs full schema and file validation across the entire submission bundle.
@@ -201,6 +222,16 @@ def validate_submission_bundle(submission_dir: Path) -> None:
     # Validate evaluation config
     eval_yaml = submission_dir / "eval_config.yaml"
     validate_eval_config(eval_yaml)
+
+    # Validate prompt template safety for prompts/*.md
+    prompts_dir = submission_dir / "prompts"
+    if prompts_dir.exists() and prompts_dir.is_dir():
+        for prompt_file in sorted(prompts_dir.glob("*.md")):
+            content = prompt_file.read_text(encoding="utf-8")
+            try:
+                validate_prompt_template_safety(content)
+            except ValueError as e:
+                raise ValueError(f"Prompt template safety error in {prompt_file.name}: {e}") from e
 
     # Validate sub_agents/*.yaml if directory exists
     sub_agents_dir = submission_dir / "sub_agents"

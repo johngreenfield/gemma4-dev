@@ -21,6 +21,7 @@ from scripts.build_kaggle_submission import (
     load_yaml_with_includes,
     normalize_line_endings,
     validate_eval_config,
+    validate_prompt_template_safety,
     validate_sampling_config,
     validate_submission_bundle,
     validate_yaml_model,
@@ -98,8 +99,8 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         f"CRLF bytes detected in packaged file: {name}",
                     )
 
-    def test_build_submission_v1_4_configuration(self):
-        """Verify v1.4 submission restores v1.2 winning core and targeted refinement rules."""
+    def test_build_submission_v1_5_configuration(self):
+        """Verify v1.5 submission restores v1.2 winning core, 26-call/7-min budget, and curly-brace-free prompt."""
         agent_data = load_yaml_with_includes(self.submission_dir / "agent.yaml")
         tools = agent_data.get("tools", [])
 
@@ -117,13 +118,13 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertNotIn("search_similar_code", tools)
         self.assertNotIn("get_code_subgraph", tools)
 
-        # 2. Operational budgets restored in eval_config.yaml
+        # 2. Operational budgets updated in eval_config.yaml for v1.5 (26 calls, 7 minutes)
         eval_data = load_yaml_with_includes(self.submission_dir / "eval_config.yaml")
         eval_cfg = eval_data.get("evaluation", {})
         self.assertEqual(eval_cfg.get("timeout_seconds"), 240)
-        self.assertEqual(eval_cfg.get("max_tool_calls"), 28)
-        self.assertEqual(eval_cfg.get("max_time_minutes"), 8)
-        self.assertEqual(eval_cfg.get("max_turns"), 40)
+        self.assertEqual(eval_cfg.get("max_tool_calls"), 26)
+        self.assertEqual(eval_cfg.get("max_time_minutes"), 7)
+        self.assertEqual(eval_cfg.get("max_turns"), 38)
 
         # 3. Sampling config restored with thinking_budget 4096
         sampling_data = load_yaml_with_includes(self.submission_dir / "configs" / "sampling.yaml")
@@ -134,14 +135,48 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertEqual(thinking_cfg.get("thinking_budget"), 4096)
         self.assertTrue(thinking_cfg.get("include_thoughts"))
 
-        # 4. System prompt restored with Call-12 deadline and targeted refinement
+        # 4. System prompt restored with Call-12 deadline, 26-call/7-min budget, and targeted refinement
         prompt_text = (self.submission_dir / "prompts" / "system.md").read_text(encoding="utf-8")
-        self.assertIn("**28 tool calls** and **8 minutes**", prompt_text)
+        self.assertIn("**26 tool calls** and **7 minutes**", prompt_text)
         self.assertIn("By your 12th tool call, you MUST have called `edit_file`", prompt_text)
         self.assertIn('pytest <path/to/test_file.py> -k "<test_name>" --tb=short -q --no-header', prompt_text)
-        self.assertIn("Post-Edit Syntax & Test Refinement Loop (Calls 12–26)", prompt_text)
+        self.assertIn("Post-Edit Syntax & Test Refinement Loop (Calls 12–25)", prompt_text)
         self.assertIn("SyntaxError", prompt_text)
         self.assertIn("TypeError", prompt_text)
+        self.assertIn('rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*"', prompt_text)
+
+    def test_prompt_contains_no_unsafe_curly_braces(self):
+        """Verify prompt templates contain zero unsafe curly braces that could trigger ADK interpolation errors."""
+        system_prompt_path = self.submission_dir / "prompts" / "system.md"
+        system_prompt_text = system_prompt_path.read_text(encoding="utf-8")
+
+        # In system.md, we enforce ZERO curly braces anywhere
+        self.assertNotIn("{", system_prompt_text, "Found '{' in system.md prompt template")
+        self.assertNotIn("}", system_prompt_text, "Found '}' in system.md prompt template")
+
+        # Verify validator passes on current prompts
+        validate_prompt_template_safety(system_prompt_text)
+
+        analyzer_prompt_path = self.submission_dir / "prompts" / "analyzer.md"
+        if analyzer_prompt_path.exists():
+            analyzer_prompt_text = analyzer_prompt_path.read_text(encoding="utf-8")
+            validate_prompt_template_safety(analyzer_prompt_text)
+
+        # Verify allowed placeholders pass
+        allowed_sample = "Fix defect for {problem_description} considering hints {hints}."
+        validate_prompt_template_safety(allowed_sample)
+
+        # Verify dangerous/unintended interpolation patterns raise ValueError
+        unsafe_samples = [
+            'f"{n.lineno}: {type(n).__name__}"',
+            "function() { return 1; }",
+            "dict(a={some_key})",
+            "Unclosed {brace",
+            "Single closing brace}",
+        ]
+        for unsafe in unsafe_samples:
+            with self.assertRaises(ValueError):
+                validate_prompt_template_safety(unsafe)
 
     def test_build_submission_with_declared_skills_and_subagents(self):
         """Verify skills and subagents are packaged when explicitly declared in agent.yaml."""
