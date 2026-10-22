@@ -100,11 +100,11 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                     )
 
     def test_build_submission_v1_5_configuration(self):
-        """Verify v1.5 submission restores v1.2 winning core, 26-call/7-min budget, and curly-brace-free prompt."""
+        """Verify v1.5 submission retains winning core, 26-call/7-min budget, and curly-brace-free prompt."""
         agent_data = load_yaml_with_includes(self.submission_dir / "agent.yaml")
         tools = agent_data.get("tools", [])
 
-        # 1. Exact 7 tools from v1.2
+        # 1. Exact 7 tools from v1.2 / v1.5
         expected_tools = [
             "run_command",
             "read_file",
@@ -118,7 +118,7 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertNotIn("search_similar_code", tools)
         self.assertNotIn("get_code_subgraph", tools)
 
-        # 2. Operational budgets updated in eval_config.yaml for v1.5 (26 calls, 7 minutes)
+        # 2. Operational budgets updated in eval_config.yaml (26 calls, 7 minutes, 38 turns)
         eval_data = load_yaml_with_includes(self.submission_dir / "eval_config.yaml")
         eval_cfg = eval_data.get("evaluation", {})
         self.assertEqual(eval_cfg.get("timeout_seconds"), 240)
@@ -144,6 +144,33 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertIn("SyntaxError", prompt_text)
         self.assertIn("TypeError", prompt_text)
         self.assertIn('rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*"', prompt_text)
+
+    def test_build_submission_v1_6_configuration(self):
+        """Verify v1.6 submission keeps winning configuration and adds repo architecture, fast recovery, and pre-submit syntax gate."""
+        prompt_path = self.submission_dir / "prompts" / "system.md"
+        prompt_text = prompt_path.read_text(encoding="utf-8")
+
+        # 1. Strictly ZERO curly braces anywhere in prompts/system.md
+        self.assertNotIn("{", prompt_text, "Found '{' in v1.6 system.md")
+        self.assertNotIn("}", prompt_text, "Found '}' in v1.6 system.md")
+        validate_prompt_template_safety(prompt_text)
+
+        # 2. Repository-Specific Architecture & Sync/Async Mirroring
+        self.assertIn("AsyncClient", prompt_text)
+        self.assertIn("httpx/_client.py", prompt_text)
+        self.assertIn("src/requests/", prompt_text)
+        self.assertIn("fastapi/routing.py", prompt_text)
+        self.assertIn("docs_src/", prompt_text)
+        self.assertIn("rich/console.py", prompt_text)
+
+        # 3. edit_file Fast Recovery Rule
+        self.assertIn("FileEditError", prompt_text)
+        self.assertIn("3 to 5 extra surrounding lines", prompt_text)
+
+        # 4. Pre-Submit Syntax & Diff Verification Gate
+        self.assertIn("py_compile", prompt_text)
+        self.assertIn("git status -s", prompt_text)
+        self.assertIn("IndentationError", prompt_text)
 
     def test_prompt_contains_no_unsafe_curly_braces(self):
         """Verify prompt templates contain zero unsafe curly braces that could trigger ADK interpolation errors."""
