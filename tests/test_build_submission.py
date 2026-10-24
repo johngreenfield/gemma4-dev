@@ -99,12 +99,12 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         f"CRLF bytes detected in packaged file: {name}",
                     )
 
-    def test_build_submission_v1_5_configuration(self):
-        """Verify v1.5 submission retains winning core, 26-call/7-min budget, and curly-brace-free prompt."""
+    def test_build_submission_v1_7_configuration(self):
+        """Verify v1.7 submission retains winning 7-tool core, calibrated temperature (0.4), and expanded budget (28c/8m)."""
         agent_data = load_yaml_with_includes(self.submission_dir / "agent.yaml")
         tools = agent_data.get("tools", [])
 
-        # 1. Exact 7 tools from v1.2 / v1.5
+        # 1. Exact 7 tools from v1.2 / v1.5 / v1.7
         expected_tools = [
             "run_command",
             "read_file",
@@ -118,24 +118,24 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertNotIn("search_similar_code", tools)
         self.assertNotIn("get_code_subgraph", tools)
 
-        # 2. Operational budgets updated in eval_config.yaml (26 calls, 7 minutes, 38 turns)
+        # 2. Operational budgets updated in eval_config.yaml (28 calls, 8 minutes, 40 turns)
         eval_data = load_yaml_with_includes(self.submission_dir / "eval_config.yaml")
         eval_cfg = eval_data.get("evaluation", {})
         self.assertEqual(eval_cfg.get("timeout_seconds"), 240)
-        self.assertEqual(eval_cfg.get("max_tool_calls"), 26)
-        self.assertEqual(eval_cfg.get("max_time_minutes"), 7)
-        self.assertEqual(eval_cfg.get("max_turns"), 38)
+        self.assertEqual(eval_cfg.get("max_tool_calls"), 28)
+        self.assertEqual(eval_cfg.get("max_time_minutes"), 8)
+        self.assertEqual(eval_cfg.get("max_turns"), 40)
 
-        # 3. Sampling config restored with thinking_budget 4096
+        # 3. Sampling config calibrated with temperature 0.4 and thinking_budget 4096
         sampling_data = load_yaml_with_includes(self.submission_dir / "configs" / "sampling.yaml")
-        self.assertEqual(sampling_data.get("temperature"), 1.0)
+        self.assertEqual(sampling_data.get("temperature"), 0.4)
         self.assertEqual(sampling_data.get("top_p"), 0.95)
         self.assertEqual(sampling_data.get("max_output_tokens"), 16384)
         thinking_cfg = sampling_data.get("thinking_config", {})
         self.assertEqual(thinking_cfg.get("thinking_budget"), 4096)
         self.assertTrue(thinking_cfg.get("include_thoughts"))
 
-        # 4. System prompt restored with Call-12 deadline, 26-call/7-min budget, and targeted refinement
+        # 4. System prompt restored to exact v1.5 gold standard with Call-12 deadline and targeted refinement
         prompt_text = (self.submission_dir / "prompts" / "system.md").read_text(encoding="utf-8")
         self.assertIn("**26 tool calls** and **7 minutes**", prompt_text)
         self.assertIn("By your 12th tool call, you MUST have called `edit_file`", prompt_text)
@@ -145,32 +145,28 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertIn("TypeError", prompt_text)
         self.assertIn('rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*"', prompt_text)
 
-    def test_build_submission_v1_6_configuration(self):
-        """Verify v1.6 submission keeps winning configuration and adds repo architecture, fast recovery, and pre-submit syntax gate."""
+    def test_reverted_v1_5_prompt_invariants(self):
+        """Verify prompts/system.md is restored to exact v1.5 prompt with zero prompt bloat and zero pre-submit gates."""
         prompt_path = self.submission_dir / "prompts" / "system.md"
         prompt_text = prompt_path.read_text(encoding="utf-8")
 
         # 1. Strictly ZERO curly braces anywhere in prompts/system.md
-        self.assertNotIn("{", prompt_text, "Found '{' in v1.6 system.md")
-        self.assertNotIn("}", prompt_text, "Found '}' in v1.6 system.md")
+        self.assertNotIn("{", prompt_text, "Found '{' in system.md")
+        self.assertNotIn("}", prompt_text, "Found '}' in system.md")
         validate_prompt_template_safety(prompt_text)
 
-        # 2. Repository-Specific Architecture & Sync/Async Mirroring
-        self.assertIn("AsyncClient", prompt_text)
-        self.assertIn("httpx/_client.py", prompt_text)
-        self.assertIn("src/requests/", prompt_text)
-        self.assertIn("fastapi/routing.py", prompt_text)
-        self.assertIn("docs_src/", prompt_text)
-        self.assertIn("rich/console.py", prompt_text)
+        # 2. Reverted v1.6 prompt bloat: zero hardcoded repo filename lists (avoiding filename anchoring bias)
+        self.assertNotIn("AsyncClient", prompt_text)
+        self.assertNotIn("httpx/_client.py", prompt_text)
+        self.assertNotIn("src/requests/", prompt_text)
+        self.assertNotIn("fastapi/routing.py", prompt_text)
+        self.assertNotIn("rich/console.py", prompt_text)
 
-        # 3. edit_file Fast Recovery Rule
-        self.assertIn("FileEditError", prompt_text)
-        self.assertIn("3 to 5 extra surrounding lines", prompt_text)
-
-        # 4. Pre-Submit Syntax & Diff Verification Gate
-        self.assertIn("py_compile", prompt_text)
-        self.assertIn("git status -s", prompt_text)
-        self.assertIn("IndentationError", prompt_text)
+        # 3. Reverted v1.6 pre-submit gate and recovery bloat (avoiding turn starvation / delayed submission)
+        self.assertNotIn("py_compile", prompt_text)
+        self.assertNotIn("git status -s", prompt_text)
+        self.assertNotIn("IndentationError", prompt_text)
+        self.assertNotIn("FileEditError", prompt_text)
 
     def test_prompt_contains_no_unsafe_curly_braces(self):
         """Verify prompt templates contain zero unsafe curly braces that could trigger ADK interpolation errors."""

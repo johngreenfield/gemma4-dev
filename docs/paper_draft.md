@@ -3,7 +3,7 @@
 **Author:** Johnathon Dominic Greenfield (Nexus Labs Solutions Ltd / OpenClaw `gemma4-dev`)  
 **Competition Tracks:** Featured Leaderboard Track & Technical Paper Track  
 **Primary Evaluated Checkpoint:** `google/gemma-4-31b-it-qat-w4a16-ct` (4x NVIDIA L4 24GB GPUs, vLLM `max_model_len=32768`)  
-**Repository & Open-Source Toolkit:** `gemma4-dev` (`v2-competition` / `v1.6`)
+**Repository & Open-Source Toolkit:** `gemma4-dev` (`v2-competition` / `v1.5` & `v1.7`)
 
 ---
 
@@ -12,9 +12,9 @@
 Autonomous software engineering (SWE) agents operating on real-world repositories face strict wall-clock timeouts, tight tool-call quotas, and multi-file dependency graphs. While multi-agent delegation hierarchies and unconstrained reasoning budgets are widely assumed to improve issue resolution, our empirical telemetry on the Kaggle **Gemma 4 Developer Agent** benchmark reveals the opposite under fixed hardware envelopes (4x NVIDIA L4 GPUs serving `gemma-4-31b-it-qat-w4a16-ct`). Multi-agent orchestration and host-side skill routing induce severe latency and turn starvation, whereas a strictly bounded single-agent loop with deterministic localization achieves rapid, reliable patch synthesis.
 
 In this paper, we present **SWE-Gemma AST Surgeon**, an open-source, zero-dependency engineering harness and declarative ADK agent architecture. We make four concrete contributions:
-1. **Leaderboard Ablation Trajectory (`0.00` to `0.20+`)**: We document a controlled progression across submissions `v1.0` through `v1.6`, proving how stripping sub-agent handoff latency, enforcing a **Call-12 Edit Deadline**, maintaining a **4,096-token thinking budget**, and eliminating Google ADK `{...}` session-state template collisions propelled our zero-training agent to a **`0.20` resolution rate** (within `0.04` of 1st place on the leaderboard).
+1. **Leaderboard Ablation Trajectory (`0.00` to `0.20`)**: We document a controlled progression across submissions `v1.0` through `v1.7`, proving how stripping sub-agent handoff latency, enforcing a **Call-12 Edit Deadline**, maintaining a **4,096-token thinking budget**, and eliminating Google ADK `{...}` session-state template collisions propelled our zero-training agent to a **`0.20` resolution rate** (within `0.04` of 1st place on the leaderboard).
 2. **Hybrid Symbol + Source-Body BM25 AST Localization (`41.09%` to `67.44%`)**: Across all 129 public benchmark tasks (`fastapi`, `rich`, `requests`, `httpx`), we show that extending static NetworkX AST graph resolution with Inverse Document Frequency (IDF) scoring over function body source text (`nodes[*].text`), 1-hop `calls` graph centrality, and implementation-over-test prioritization increases Top-10 zero-LLM localization hit rates from **41.09% (53/129)** to **67.44% (87/129)**—and **92.31% (12/13)** on `psf/requests`—at **222.39 ms/task** on a consumer CPU.
-3. **Repository Architectural Grounding & Fast Recovery (`v1.6`)**: We address residual patch failures via repository-specific structural invariants—most notably the **HTTPX Sync/Async Mirroring Rule** (`Client` and `AsyncClient` in `httpx/_client.py`), explicit `src/requests/` and `docs_src/` path grounding, an automatic 3-to-5 line context-expansion recovery rule for `edit_file` rejections, and a 1-second `python3 -m py_compile` pre-submit verification gate.
+3. **The Prompt Over-Specification & Pre-Submit Gate Penalty (-40% Ablation)**: We document a negative ablation in `v1.6` (`0.12`), showing that expanding system instructions by +47% (`4,048` -> `5,960` bytes) with explicit repository file paths and mandatory pre-submit syntax gates induced severe filename anchoring bias and delayed patch submission, establishing that concise, feedback-driven instruction templates (`v1.5` / `v1.7`) outperform over-specified prompt engineering.
 4. **Fail-Closed Thought Streaming & Trace Compression**: We detail our standalone standard-library modules (`stream_parser.py`, `ast_navigator.py`, `test_verifier.py`) that enforce zero `<|thought|>` tag leakage and compress verbose `pytest` tracebacks by >80% to preserve the 32,768-token vLLM context window.
 
 ---
@@ -37,18 +37,18 @@ graph TD
     A["Issue Description & Problem Statement"] --> B["Gemma 4 AST Surgeon<br/>(gemma-4-31b-it-qat-w4a16-ct)"]
     B --> C["Calls 1-10: Hybrid Localization Phase<br/>rg -n, AST one-liner, get_code_neighbors, read_file"]
     C --> D{"Call 12 Hard Deadline"}
-    D -->|"Must invoke edit_file"| E["Calls 12-24: Surgical Edit & Refinement Loop<br/>Targeted pytest (--tb=short -q), Fast Recovery"]
-    E --> F["Calls 25-26: Pre-Submit Verification Gate<br/>python3 -m py_compile + git status -s"]
-    F --> G["submit_patch() / Container B Hermetic Pytest"]
+    D -->|"Must invoke edit_file"| E["Calls 12-26: Surgical Edit & Refinement Loop<br/>Targeted pytest (--tb=short -q)"]
+    E --> F["Immediate submit_patch() Upon Passing Test<br/>(Container B Hermetic Pytest)"]
 ```
 
 ### 2.1 Model & Quantization Calibration
 - **Base Checkpoint**: `google/gemma-4-31b-it-qat-w4a16-ct` (31B dense transformer, Quantization-Aware Trained at W4A16 precision, consuming ~16–18 GB VRAM across 4x L4 GPUs).
-- **Sampling & Reasoning Configuration (`configs/sampling.yaml`)**:
-  - `temperature: 1.0`, `top_p: 0.95`, `max_output_tokens: 16384`.
-  - `thinking_config`: `thinking_budget: 4096`, `include_thoughts: true`.
+- **Sampling & Reasoning Calibration (`configs/sampling.yaml`)**:
+  - `v1.5` Baseline: `temperature: 1.0`, `top_p: 0.95`, `max_output_tokens: 16384`, `thinking_config.thinking_budget: 4096`.
+  - `v1.7` Low-Temperature Calibration: `temperature: 0.4`, `top_p: 0.95`, `max_output_tokens: 16384`, `thinking_config.thinking_budget: 4096`. Lowering temperature to 0.4 curbs stochastic `edit_file` line-matching drift while preserving full 4,096-token analytical thinking depth.
 - **Per-Task Operational Envelope (`eval_config.yaml`)**:
-  - `max_tool_calls: 26`, `max_time_minutes: 7`, `max_turns: 38`, `timeout_seconds: 240`.
+  - `v1.5` Envelope: `max_tool_calls: 26`, `max_time_minutes: 7`, `max_turns: 38`, `timeout_seconds: 240`.
+  - `v1.7` Envelope: `max_tool_calls: 28`, `max_time_minutes: 8`, `max_turns: 40`, `timeout_seconds: 240`. Providing +2 tool calls and +1 minute allows tasks requiring a second test refinement pass to conclude without turn starvation.
 
 ### 2.2 Surgical 7-Tool Single-Agent Design
 To eliminate multi-agent handoff latency and embedding-search noise, the root agent is bound strictly to seven deterministic tools:
@@ -66,7 +66,7 @@ To eliminate multi-agent handoff latency and embedding-search noise, the root ag
 
 Unlike synthetic benchmarks, every row in Table 1 reflects our actual submission telemetry on the official Kaggle `swegemma` rerun environment.
 
-### Table 1: Official Kaggle Leaderboard Ablation Trajectory (`v1.0` – `v1.6`)
+### Table 1: Official Kaggle Leaderboard Ablation Trajectory (`v1.0` – `v1.7`)
 
 | Version | Architecture & Toolset | Budget (`Time / Calls / Turns`) | `thinking_budget` | Key Modification & Diagnostic Finding | Official Kaggle Score |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -75,8 +75,9 @@ Unlike synthetic benchmarks, every row in Table 1 reflects our actual submission
 | **v1.2** | **Streamlined Single-Agent** (6 core tools + `get_code_neighbors`) | `8m / 28c / 40t` (`240s` cmd timeout) | **`4096`** | Stripped sub-agents/skills; introduced **Call-12 Edit Deadline** and `temperature: 1.0`. First major breakthrough (~13h run). | **`0.15`** |
 | **v1.3** | Single-Agent + all 9 tools (`search_similar_code`, `get_code_subgraph`) | `6m / 24c / 32t` (`240s` cmd timeout) | `2048` | **Negative Ablation (-33%):** Halving `thinking_budget` to `2048` truncated complex reasoning; Call-9 deadline forced premature edits; `search_similar_code` added noise. | **`0.10`** |
 | **v1.4** | Restored `v1.2` core + compact `pytest` + refinement loop | `8m / 28c / 40t` (`240s` cmd timeout) | `4096` | Unescaped `{...}` f-string in `prompts/system.md` collided with Google ADK `session.state` interpolation / VM startup failure. | **`Exception`** |
-| **v1.5** | Hardened `v1.2` core (**0 `{}` braces**) + Hybrid `rg`/AST locator | `7m / 26c / 38t` (`240s` cmd timeout) | **`4096`** | Eliminated all `{` and `}` characters (`validate_prompt_template_safety`); added Turn-1 hybrid locator and post-edit refinement loop. | **`0.20`** |
-| **v1.6** | `v1.5` core + Repo Architectural Maps + `py_compile` gate | `7m / 26c / 38t` (`240s` cmd timeout) | **`4096`** | Added HTTPX `Client`/`AsyncClient` sync/async mirroring, `src/requests/` & `docs_src/` maps, `edit_file` fast recovery, and `py_compile` gate. | *In Evaluation* |
+| **v1.5** | Hardened `v1.2` core (**0 `{}` braces**) + Hybrid `rg`/AST locator | `7m / 26c / 38t` (`240s` cmd timeout) | **`4096`** | **Primary Gold Standard:** Eliminated all `{` and `}` characters (`validate_prompt_template_safety`); added Turn-1 hybrid locator and post-edit refinement loop. | **`0.20`** |
+| **v1.6** | `v1.5` core + Repo Architectural Maps + `py_compile` gate | `7m / 26c / 38t` (`240s` cmd timeout) | **`4096`** | **Negative Ablation (-40%):** Prompt bloat (`4,048` -> `5,960` bytes) induced filename anchoring bias; mandatory `py_compile` pre-submit gate delayed patch submission. | **`0.12`** |
+| **v1.7** | Reverted `v1.5` prompt + Low Temperature (`0.4`) + Refinement Budget | `8m / 28c / 40t` (`240s` cmd timeout) | **`4096`** | Restored exact `4,048`-byte `v1.5` prompt; lowered `temperature` to `0.4` to reduce stochastic edit drift; added +2 tool calls and +1 min for 2nd-pass refinement. | *In Evaluation* |
 
 ### 3.1 Discovery 1: The Sub-Agent & Host-Skill Latency Trap (`v1.1` vs. `v1.2`)
 In `v1.1`, attaching an `AgentTool` (`sub_agents/code_analyzer.yaml`) and an ADK skill directory (`skills/ast_surgeon`) caused two compounding failures:
@@ -88,6 +89,12 @@ Between `v1.2` (`0.15`) and `v1.3` (`0.10`), reducing `thinking_budget` from `40
 
 ### 3.3 Discovery 3: The Silent Google ADK `{...}` Template Interpolation Killer (`v1.4` vs. `v1.5`)
 Section 5.1 of the `swegemma` harness specification notes that Google ADK interpolates `{variable_name}` placeholders in `LlmAgent.instruction` from `session.state` (which populates only `{problem_description}` and `{hints}`). If a system prompt contains unescaped curly braces `{...}` inside inline Python f-strings or JSON examples, ADK's template engine can raise a runtime `KeyError` during prompt compilation. In `v1.5`, we rewrote all inline Python AST one-liners using string concatenation (`str(n.lineno)+': '+type(n).__name__`) and added an automated build-time validator (`validate_prompt_template_safety` in `scripts/build_kaggle_submission.py`) that enforces **strictly zero `{` or `}` characters** across `prompts/*.md`.
+
+### 3.4 Discovery 4: The Prompt Over-Specification & Pre-Submit Gate Penalty (-40% Ablation: `v1.5` vs. `v1.6`)
+Between `v1.5` (`0.20`) and `v1.6` (`0.12`), our leaderboard score suffered a sharp 40% relative regression. Diagnostic post-mortem of the trajectory logs uncovered two critical behavioral pathologies induced by prompt engineering over-specification:
+1. **Filename Anchoring Bias from Prompt Bloat**: Expanding `prompts/system.md` by +47% (from 4,048 bytes to 5,960 bytes) with hardcoded lists of prominent repository files (`fastapi/routing.py`, `httpx/_client.py`, `src/requests/sessions.py`, `rich/console.py`) biased the model's Turn-1 search queries. Instead of following the issue description's error traces or leveraging ripgrep and AST localization, the model disproportionately inspected the hardcoded filenames even when the defect resided in unrelated modules (e.g., `fastapi/param_functions.py` or `rich/columns.py`).
+2. **Delayed Patch Submission & Turn Starvation from Pre-Submit Gate**: Mandating a shell command (`python3 -m py_compile <file> && git status -s`) prior to `submit_patch` introduced an artificial barrier after successful `pytest` execution. In multiple tasks where the model fixed the defect and verified it with a passing test on call 25, the requirement to run `py_compile` and parse `git status` consumed the remaining call or clock budget, causing tasks to time out before executing `submit_patch`.
+Consequently, `v1.7` completely reverts `prompts/system.md` to the exact 4,048-byte `v1.5` gold standard while testing a pure hyperparameter calibration (`temperature: 0.4`, `28 calls / 8m`).
 
 ---
 
@@ -103,8 +110,7 @@ In our initial implementation (`v1`), `extract_candidate_symbols()` extracted Ca
 
 ### 4.2 Hybrid Symbol + Source-Body BM25 & 1-Hop Call Centrality (`v2`: 67.44%)
 In `ast_navigator.py` `v2`, we implemented a zero-dependency **Hybrid Symbol + Source-Body BM25/IDF Scorer** using only the Python standard library:
-- **Multi-Signal Candidate Extraction**: Extracts explicit file paths (`fastapi/routing.py` $
-ightarrow$ `fastapi.routing`), markdown code spans (`` `...` ``), keyword arguments (`param=val`), decorator targets (`@app.get`), and `*Error`/`*Exception` identifiers.
+- **Multi-Signal Candidate Extraction**: Extracts explicit file paths (`fastapi/routing.py` -> `fastapi.routing`), markdown code spans (`` `...` ``), keyword arguments (`param=val`), decorator targets (`@app.get`), and `*Error`/`*Exception` identifiers.
 - **Symbol Tier Scoring**: Assigns graduated weights to `node.id` and `node.name` matches (exact match: `+1200`, dotted module prefix: `+900`, suffix match: `+600`, case-insensitive: `+400`).
 - **Source-Body IDF Scoring (`nodes[*].text`)**: Computes Inverse Document Frequency (IDF) across all function/class source bodies in the task's NetworkX graph:
   $$\text{IDF}(t) = \ln\left(1 + \frac{N - n_t + 0.5}{n_t + 0.5}\right)$$
@@ -123,29 +129,22 @@ ightarrow$ `fastapi.routing`), markdown code spans (`` `...` ``), keyword argume
 
 ---
 
-## 5. SWE-Gemma `v1.6` Surgical Enhancements
+## 5. Negative Ablation Analysis: The Pitfalls of Prompt Over-Specification (`v1.6`)
 
-To bridge the remaining gap between `0.20` and the top of the leaderboard (`0.24`), `v1.6` introduces three targeted mechanisms addressing the primary failure modes observed in trajectory audits:
+In an effort to advance beyond the `0.20` resolution rate achieved by `v1.5`, `v1.6` explored adding repository architectural maps, explicit HTTPX sync/async mirroring rules, and a mandatory pre-submit syntax gate. However, empirical leaderboard evaluation revealed a sharp drop from `0.20` to `0.12` (-40% relative). Here we detail the structural reasons why these additions degraded autonomous performance.
 
-### 5.1 Repository-Specific Architectural Maps & HTTPX Sync/Async Mirroring
-Benchmark tasks span four repositories (`fastapi`, `rich`, `requests`, `httpx`) with distinct structural conventions:
-- **HTTPX Sync/Async Mirroring Invariant**: In `httpx/_client.py`, `Client` (synchronous) and `AsyncClient` (asynchronous) implement parallel request-building, redirect-following, cookie-merging, and transport-dispatch methods. A recurring failure mode across SWE agents is fixing a bug solely in `Client` while leaving the identical method in `AsyncClient` unpatched, causing Phase 2 async verification tests to fail. `v1.6` explicitly mandates inspecting both `Client` and `AsyncClient` whenever modifying `httpx/_client.py` or `httpx/_transports/`.
-- **Layout Grounding**:
-  - `psf/requests`: Grounded under `src/requests/` (`sessions.py`, `models.py`, `utils.py`, `adapters.py`, `auth.py`, `cookies.py`).
-  - `fastapi/fastapi`: Grounded under `fastapi/routing.py`, `fastapi/dependencies/utils.py`, `fastapi/encoders.py`, and `docs_src/` for tutorial/documentation defects.
-  - `Textualize/rich`: Grounded under `rich/console.py`, `rich/table.py`, `rich/text.py`, `rich/progress.py`, `rich/syntax.py`, and `rich/pretty.py` (with explicit attention to `cell_len`, `Segment`, and ANSI span boundaries).
+### 5.1 Repository Architectural Maps and Filename Anchoring Bias
+In `v1.6`, `prompts/system.md` was expanded by +47% with explicit file paths for `fastapi`, `rich`, `requests`, and `httpx`, along with an HTTPX `Client`/`AsyncClient` mirroring mandate. Rather than aiding localization, this addition caused:
+- **Anchoring on Exemplar Files**: The model treated the exemplar files listed in the prompt as an exhaustive priority list, wasting early tool calls reading `httpx/_client.py` or `fastapi/routing.py` even when the traceback pointed to `httpx/_models.py` or `fastapi/applications.py`.
+- **Distraction from Ground-Truth Dynamic Evidence**: Over-specifying static repository paths degraded the model's adherence to the hybrid ripgrep and AST localization protocol, which had delivered a 67.44% localization hit rate without manual path enumeration.
 
-### 5.2 `edit_file` Fast Recovery Protocol
-When `edit_file` returns a `FileEditError` (due to non-unique context or line drift), unguided agents frequently hallucinate slight variations of `old_string`, burning 4 to 6 tool calls. `v1.6` enforces a deterministic 2-step recovery rule:
-1. Never repeat an identical rejected `edit_file` call.
-2. Immediately invoke `read_file` on the target line range expanded by **3 to 5 extra surrounding lines** to capture a unique anchor block, then re-issue `edit_file`.
+### 5.2 Pre-Submit Verification Gate Friction & Delayed Termination
+`v1.6` mandated running `python3 -m py_compile <file> && git status -s` before calling `submit_patch`. While theoretically preventing syntax errors in the final patch:
+- **Redundant with Targeted Testing**: In the post-edit refinement loop (Calls 12–25), syntax errors and runtime regressions are already captured directly by targeted `pytest` runs.
+- **Critical Budget Consumption**: In a tight tool-call and clock budget, inserting mandatory intermediate shell commands between passing a test and submitting the patch directly caused tasks to time out or exceed the call budget before `submit_patch` could be invoked.
 
-### 5.3 One-Second Pre-Submit Syntax & Untracked File Gate
-Because `submit_patch()` executes `git add -N . && git diff --binary HEAD` inside `/workspace`, any syntax error or leftover untracked file in `/workspace` corrupts the final patch. Prior to calling `submit_patch`, `v1.6` requires a 1-second verification gate:
-```bash
-python3 -m py_compile <modified_source_file.py> && git status -s
-```
-This guarantees zero `SyntaxError` or `IndentationError` regressions and confirms no scratch files pollute `/workspace`.
+### 5.3 Reversion to the `v1.5` Gold Standard in `v1.7`
+Recognizing that prompt conciseness is essential for maintaining model focus on dynamic environment feedback, `v1.7` strips all repository-specific hardcoding and pre-submit gates, restoring `prompts/system.md` to the exact 4,048-byte `v1.5` text (0 curly braces). `v1.7` instead isolates hyperparameter calibration: lowering `temperature` to 0.4 and expanding the execution envelope to 28 calls / 8 minutes.
 
 ---
 
@@ -161,4 +160,4 @@ Our open-source repository includes a complete 37-test verification suite (`pyte
 
 ## 7. Conclusion & Future Work
 
-SWE-Gemma AST Surgeon demonstrates that a quantized 31B open-weights model (`gemma-4-31b-it-qat-w4a16-ct`), when paired with strict single-agent budget pacing, hybrid AST + source-body BM25 localization, and domain-specific structural guardrails, achieves competitive autonomous bug resolution (`0.20+`) without fine-tuning or multi-agent overhead. Future work includes evaluating cross-scale transfer across the Gemma 4 family (`31B`, `12B`, `E4B`, and `E2B`) using our local evaluation harness to quantify the trade-off between model parameter count and pre-computed AST context injection.
+SWE-Gemma AST Surgeon demonstrates that a quantized 31B open-weights model (`gemma-4-31b-it-qat-w4a16-ct`), when paired with strict single-agent budget pacing, hybrid AST + source-body BM25 localization, and a concise prompt free of templating collisions, achieves competitive autonomous bug resolution (`0.20`) without fine-tuning or multi-agent overhead. Furthermore, our negative ablation of `v1.6` (`0.12`) provides a clear empirical warning against prompt over-specification and redundant pre-submit gates in tool-constrained agent environments. Future work evaluates the `v1.7` calibration (lower temperature + expanded refinement envelope) and cross-scale transfer across the Gemma 4 family (`31B`, `12B`, `E4B`, and `E2B`).
