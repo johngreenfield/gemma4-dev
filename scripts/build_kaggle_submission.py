@@ -206,6 +206,55 @@ def validate_prompt_template_safety(prompt_text: str) -> None:
         )
 
 
+def validate_cross_file_consistency(
+    agent_cfg: Dict[str, Any],
+    eval_cfg: Dict[str, Any],
+    prompt_text: str,
+) -> None:
+    """
+    Validates cross-file consistency between agent.yaml, eval_config.yaml, and prompts/system.md.
+    - Ensures tool-call budget and time budget in eval_config appear in system.md.
+    - Ensures that if get_code_neighbors is not declared in agent.yaml tools,
+      it is not referenced in system.md.
+    """
+    eval_dict = eval_cfg.get("evaluation", {}) if isinstance(eval_cfg, dict) else {}
+    max_tool_calls = eval_dict.get("max_tool_calls")
+    max_time_minutes = eval_dict.get("max_time_minutes")
+
+    if max_tool_calls is not None:
+        pattern_calls = f"{max_tool_calls} tool calls"
+        pattern_call_hyphen = f"{max_tool_calls}-tool-call"
+        if pattern_calls not in prompt_text and pattern_call_hyphen not in prompt_text:
+            raise ValueError(
+                f"eval_config.yaml max_tool_calls ({max_tool_calls}) not found in system prompt. "
+                f"Expected '{pattern_calls}' or '{pattern_call_hyphen}'."
+            )
+
+    if max_time_minutes is not None:
+        pattern_minutes = f"{max_time_minutes} minutes"
+        pattern_minute_hyphen = f"{max_time_minutes}-minute"
+        if pattern_minutes not in prompt_text and pattern_minute_hyphen not in prompt_text:
+            raise ValueError(
+                f"eval_config.yaml max_time_minutes ({max_time_minutes}) not found in system prompt. "
+                f"Expected '{pattern_minutes}' or '{pattern_minute_hyphen}'."
+            )
+
+    tools = agent_cfg.get("tools", []) if isinstance(agent_cfg, dict) else []
+    has_get_code_neighbors = False
+    for t in tools:
+        if t == "get_code_neighbors":
+            has_get_code_neighbors = True
+            break
+        elif isinstance(t, dict) and t.get("name") == "get_code_neighbors":
+            has_get_code_neighbors = True
+            break
+
+    if not has_get_code_neighbors and "get_code_neighbors" in prompt_text:
+        raise ValueError(
+            "'get_code_neighbors' referenced in system prompt but not declared in agent.yaml tools."
+        )
+
+
 def validate_submission_bundle(submission_dir: Path) -> None:
     """
     Performs full schema and file validation across the entire submission bundle.
@@ -214,6 +263,7 @@ def validate_submission_bundle(submission_dir: Path) -> None:
     if not agent_yaml.exists():
         raise ValueError(f"Missing required agent.yaml at {agent_yaml}")
     validate_yaml_model(agent_yaml)
+    agent_data = load_yaml_with_includes(agent_yaml)
 
     # Validate sampling config
     sampling_yaml = submission_dir / "configs" / "sampling.yaml"
@@ -222,9 +272,11 @@ def validate_submission_bundle(submission_dir: Path) -> None:
     # Validate evaluation config
     eval_yaml = submission_dir / "eval_config.yaml"
     validate_eval_config(eval_yaml)
+    eval_data = load_yaml_with_includes(eval_yaml)
 
     # Validate prompt template safety for prompts/*.md
     prompts_dir = submission_dir / "prompts"
+    system_prompt_text: Optional[str] = None
     if prompts_dir.exists() and prompts_dir.is_dir():
         for prompt_file in sorted(prompts_dir.glob("*.md")):
             content = prompt_file.read_text(encoding="utf-8")
@@ -232,6 +284,12 @@ def validate_submission_bundle(submission_dir: Path) -> None:
                 validate_prompt_template_safety(content)
             except ValueError as e:
                 raise ValueError(f"Prompt template safety error in {prompt_file.name}: {e}") from e
+            if prompt_file.name == "system.md":
+                system_prompt_text = content
+
+    # Cross-file consistency validation
+    if system_prompt_text is not None and isinstance(agent_data, dict) and isinstance(eval_data, dict):
+        validate_cross_file_consistency(agent_data, eval_data, system_prompt_text)
 
     # Validate sub_agents/*.yaml if directory exists
     sub_agents_dir = submission_dir / "sub_agents"

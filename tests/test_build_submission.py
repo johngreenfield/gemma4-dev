@@ -20,6 +20,7 @@ from scripts.build_kaggle_submission import (
     build_submission,
     load_yaml_with_includes,
     normalize_line_endings,
+    validate_cross_file_consistency,
     validate_eval_config,
     validate_prompt_template_safety,
     validate_sampling_config,
@@ -99,12 +100,12 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         f"CRLF bytes detected in packaged file: {name}",
                     )
 
-    def test_build_submission_v1_7_configuration(self):
-        """Verify v1.7 submission retains winning 7-tool core, calibrated temperature (0.4), and expanded budget (28c/8m)."""
+    def test_build_submission_v1_8_configuration(self):
+        """Verify v1.8 submission uses 6-tool core, restored temperature (1.0), 45-call/7-min budget, and Sliding-Window Journal."""
         agent_data = load_yaml_with_includes(self.submission_dir / "agent.yaml")
         tools = agent_data.get("tools", [])
 
-        # 1. Exact 7 tools from v1.2 / v1.5 / v1.7
+        # 1. Exact 6 tools (get_code_neighbors removed)
         expected_tools = [
             "run_command",
             "read_file",
@@ -112,38 +113,78 @@ class TestBuildKaggleSubmission(unittest.TestCase):
             "write_file",
             "get_status",
             "submit_patch",
-            "get_code_neighbors",
         ]
         self.assertEqual(tools, expected_tools)
+        self.assertNotIn("get_code_neighbors", tools)
         self.assertNotIn("search_similar_code", tools)
         self.assertNotIn("get_code_subgraph", tools)
 
-        # 2. Operational budgets updated in eval_config.yaml (28 calls, 8 minutes, 40 turns)
+        # 2. Operational budgets updated in eval_config.yaml (45 calls, 7 minutes, 50 turns)
         eval_data = load_yaml_with_includes(self.submission_dir / "eval_config.yaml")
         eval_cfg = eval_data.get("evaluation", {})
         self.assertEqual(eval_cfg.get("timeout_seconds"), 240)
-        self.assertEqual(eval_cfg.get("max_tool_calls"), 28)
-        self.assertEqual(eval_cfg.get("max_time_minutes"), 8)
-        self.assertEqual(eval_cfg.get("max_turns"), 40)
+        self.assertEqual(eval_cfg.get("max_tool_calls"), 45)
+        self.assertEqual(eval_cfg.get("max_time_minutes"), 7)
+        self.assertEqual(eval_cfg.get("max_turns"), 50)
 
-        # 3. Sampling config calibrated with temperature 0.4 and thinking_budget 4096
+        # 3. Sampling config restored to v1.5 proven temperature 1.0 and thinking_budget 4096
         sampling_data = load_yaml_with_includes(self.submission_dir / "configs" / "sampling.yaml")
-        self.assertEqual(sampling_data.get("temperature"), 0.4)
+        self.assertEqual(sampling_data.get("temperature"), 1.0)
         self.assertEqual(sampling_data.get("top_p"), 0.95)
         self.assertEqual(sampling_data.get("max_output_tokens"), 16384)
         thinking_cfg = sampling_data.get("thinking_config", {})
         self.assertEqual(thinking_cfg.get("thinking_budget"), 4096)
         self.assertTrue(thinking_cfg.get("include_thoughts"))
 
-        # 4. System prompt restored to exact v1.5 gold standard with Call-12 deadline and targeted refinement
+        # 4. System prompt synchronized with 45 calls / 7 minutes, Call-12 deadline, [JOURNAL] rule, and Calls 12-44 refinement
         prompt_text = (self.submission_dir / "prompts" / "system.md").read_text(encoding="utf-8")
-        self.assertIn("**26 tool calls** and **7 minutes**", prompt_text)
+        self.assertIn("**45 tool calls** and **7 minutes**", prompt_text)
         self.assertIn("By your 12th tool call, you MUST have called `edit_file`", prompt_text)
+        self.assertIn("[JOURNAL | Target: <file:lines> | Cause: <1-line root cause> | Test: <pytest target> | Phase: <Locate/Edit/Verify>]", prompt_text)
         self.assertIn('pytest <path/to/test_file.py> -k "<test_name>" --tb=short -q --no-header', prompt_text)
-        self.assertIn("Post-Edit Syntax & Test Refinement Loop (Calls 12–25)", prompt_text)
+        self.assertIn("Post-Edit Syntax & Test Refinement Loop (Calls 12–44)", prompt_text)
         self.assertIn("SyntaxError", prompt_text)
         self.assertIn("TypeError", prompt_text)
         self.assertIn('rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*"', prompt_text)
+        self.assertNotIn("get_code_neighbors", prompt_text)
+
+    def test_cross_file_budget_and_tool_consistency(self):
+        """Verify cross-file consistency validator enforces sync between eval_config, agent.yaml, and system.md."""
+        agent_cfg = {"tools": ["run_command", "read_file", "edit_file", "write_file", "get_status", "submit_patch"]}
+        eval_cfg = {"evaluation": {"max_tool_calls": 45, "max_time_minutes": 7}}
+        valid_prompt = (
+            "45 tool calls and 7 minutes budget.\n"
+            "By call 12, use edit_file."
+        )
+
+        # 1. Valid configuration passes
+        validate_cross_file_consistency(agent_cfg, eval_cfg, valid_prompt)
+
+        # Also works with hyphenated patterns
+        hyphen_prompt = "45-tool-call and 7-minute budget."
+        validate_cross_file_consistency(agent_cfg, eval_cfg, hyphen_prompt)
+
+        # 2. Mismatched tool calls raises ValueError
+        bad_calls_eval = {"evaluation": {"max_tool_calls": 26, "max_time_minutes": 7}}
+        with self.assertRaises(ValueError) as ctx:
+            validate_cross_file_consistency(agent_cfg, bad_calls_eval, valid_prompt)
+        self.assertIn("max_tool_calls (26) not found in system prompt", str(ctx.exception))
+
+        # 3. Mismatched time minutes raises ValueError
+        bad_time_eval = {"evaluation": {"max_tool_calls": 45, "max_time_minutes": 8}}
+        with self.assertRaises(ValueError) as ctx:
+            validate_cross_file_consistency(agent_cfg, bad_time_eval, valid_prompt)
+        self.assertIn("max_time_minutes (8) not found in system prompt", str(ctx.exception))
+
+        # 4. Undeclared get_code_neighbors in prompt raises ValueError
+        undeclared_prompt = valid_prompt + "\nUse get_code_neighbors to inspect symbols."
+        with self.assertRaises(ValueError) as ctx:
+            validate_cross_file_consistency(agent_cfg, eval_cfg, undeclared_prompt)
+        self.assertIn("'get_code_neighbors' referenced in system prompt but not declared in agent.yaml", str(ctx.exception))
+
+        # If get_code_neighbors IS declared, it passes
+        agent_with_neighbors = {"tools": agent_cfg["tools"] + ["get_code_neighbors"]}
+        validate_cross_file_consistency(agent_with_neighbors, eval_cfg, undeclared_prompt)
 
     def test_reverted_v1_5_prompt_invariants(self):
         """Verify prompts/system.md is restored to exact v1.5 prompt with zero prompt bloat and zero pre-submit gates."""

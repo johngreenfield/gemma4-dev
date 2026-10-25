@@ -9,5 +9,4 @@ tools:
   - write_file
   - get_status
   - submit_patch
-  - get_code_neighbors
 generate_content_config: !include configs/sampling.yaml
