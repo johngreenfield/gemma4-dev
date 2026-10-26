@@ -3,7 +3,7 @@
 **Author:** Johnathon Dominic Greenfield (Nexus Labs Solutions Ltd / OpenClaw `gemma4-dev`)  
 **Competition Tracks:** Featured Leaderboard Track & Technical Paper Track  
 **Primary Evaluated Checkpoint:** `google/gemma-4-31b-it-qat-w4a16-ct` (4x NVIDIA L4 24GB GPUs, vLLM `max_model_len=32768`)  
-**Repository & Open-Source Toolkit:** `gemma4-dev` (`v2-competition` / `v1.5`, `v1.7` & `v1.8`)
+**Repository & Open-Source Toolkit:** `gemma4-dev` (`v2-competition` / `v1.5`, `v1.7`, `v1.8` & `v1.9`)
 
 ---
 
@@ -65,7 +65,7 @@ To eliminate multi-agent handoff latency, embedding-search noise, and graph tool
 
 Unlike synthetic benchmarks, every row in Table 1 reflects our actual submission telemetry on the official Kaggle `swegemma` rerun environment.
 
-### Table 1: Official Kaggle Leaderboard Ablation Trajectory (`v1.0` – `v1.8`)
+### Table 1: Official Kaggle Leaderboard Ablation Trajectory (`v1.0` – `v1.9`)
 
 | Version | Architecture & Toolset | Budget (`Time / Calls / Turns`) | `thinking_budget` | Key Modification & Diagnostic Finding | Official Kaggle Score |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -78,6 +78,7 @@ Unlike synthetic benchmarks, every row in Table 1 reflects our actual submission
 | **v1.6** | `v1.5` core + Repo Architectural Maps + `py_compile` gate | `7m / 26c / 38t` (`240s` cmd timeout) | **`4096`** | **Negative Ablation (-40%):** Prompt bloat (`4,048` -> `5,960` bytes) induced filename anchoring bias; mandatory `py_compile` pre-submit gate delayed patch submission. | **`0.12`** |
 | **v1.7** | Reverted `v1.5` prompt + Low Temperature (`0.4`) + Refinement Budget | `8m / 28c / 40t` (`240s` cmd timeout) | **`4096`** | Restored exact `4,048`-byte `v1.5` prompt; lowered `temperature` to `0.4`; expanded budget to 8m/28c. Score matched `v1.2` at `0.15`, confirming the 8-minute cliff and reduced hypothesis exploration. | **`0.15`** |
 | **v1.8** | **Streamlined 6-Tool Core** + Sliding-Window Journal + High-Throughput | `7m / 45c / 50t` (`240s` cmd timeout) | **`4096`** | Restored `temperature: 1.0`; locked proven 7-minute clock while expanding to `45 tool calls`; removed `get_code_neighbors`; introduced Sliding-Window `[JOURNAL]` for ADK compaction resilience; added cross-file consistency validator. | *In Evaluation* |
+| **v1.9** | **Compound Turn-1 Triage & Sibling Regression Check** | `7m / 45c / 50t` (`240s` cmd timeout) | **`4096`** | Retained `v1.8` envelope; introduced Turn-1 Compound Search (`source && test` in 1 call); Context-Expansion Recovery on `edit_file` mismatch (+5 lines); Two-Stage Pytest Verification (Stage 1 targeted `-k` + Stage 2 full test-file sibling regression check). | *Current Candidate* |
 
 ### 3.1 Discovery 1: The Sub-Agent & Host-Skill Latency Trap (`v1.1` vs. `v1.2`)
 In `v1.1`, attaching an `AgentTool` (`sub_agents/code_analyzer.yaml`) and an ADK skill directory (`skills/ast_surgeon`) caused two compounding failures:
@@ -104,14 +105,25 @@ Diagnostic post-mortem revealed two compounding mechanisms:
 2. **Hypothesis Exploration vs. Edit Repetition at `temperature: 0.4`**: When an initial surgical patch fails a targeted test or is rejected by `edit_file`, recovery requires formulating an alternate hypothesis regarding root cause or line boundaries. At `temperature: 0.4`, the model exhibited repetitive edit behaviors, repeatedly generating near-identical replacement strings. Conversely, `temperature: 1.0` provides the stochastic variation necessary to escape local minima during the post-edit refinement loop.
 3. **Cross-File Specification Drift**: Telemetry also exposed that while `eval_config.yaml` permitted 28 calls and 8 minutes, `prompts/system.md` had retained the 26-call / 7-minute instruction text, demonstrating the necessity of automated cross-file consistency assertions at build time.
 
-### 3.6 Design of `v1.8`: Sliding-Window State Journal & High-Throughput 45-Call / 7-Minute Budget
-To address the insights gained from `v1.5` and `v1.7`, `v1.8` introduces four key architectural enhancements:
-1. **High-Throughput 45-Tool-Call / 7-Minute Budget Envelope**: We retain the proven 7-minute wall-clock cap to avoid the global timeout cliff, while expanding the tool call ceiling to 45 calls and 50 turns. For tasks where the model executes rapid commands (such as ripgrep and targeted pytest runs requiring <5 seconds), this eliminates artificial tool-call exhaustion during multi-turn test refinement.
-2. **Deterministic 6-Tool Core**: To eliminate tool-selection overhead and prevent queries to graph tools that cannot be validated in container isolation, `get_code_neighbors` was removed, leaving strictly the 6 core deterministic file and execution tools (`run_command`, `read_file`, `edit_file`, `write_file`, `get_status`, `submit_patch`).
-3. **Sliding-Window State Journal for ADK Compaction Resilience**: Google ADK triggers conversation history compaction via `EventsCompactionConfig` once context accumulates beyond 14,336 tokens (approximately 15 conversational events). While compaction preserves system instructions and recent turns, intermediate localization evidence (exact file paths, line numbers, and pytest filter targets) can be lost. `v1.8` institutes a mandatory single-line state header at the start of every response:
+### 3.6 Design of `v1.8` & `v1.9`: Sliding-Window State Journal, Compound Turn-1 Reconnaissance, and Two-Stage Sibling Regression Verification
+
+To address the insights gained from `v1.5` and `v1.7`, `v1.8` and `v1.9` introduce five key architectural enhancements:
+1. **High-Throughput 45-Tool-Call / 7-Minute Budget Envelope (`v1.8`)**: We retain the proven 7-minute wall-clock cap to avoid the global timeout cliff, while expanding the tool call ceiling to 45 calls and 50 turns. For tasks where the model executes rapid commands (such as ripgrep and targeted pytest runs requiring <5 seconds), this eliminates artificial tool-call exhaustion during multi-turn test refinement.
+2. **Deterministic 6-Tool Core (`v1.8`)**: To eliminate tool-selection overhead and prevent queries to graph tools that cannot be validated in container isolation, `get_code_neighbors` was removed, leaving strictly the 6 core deterministic file and execution tools (`run_command`, `read_file`, `edit_file`, `write_file`, `get_status`, `submit_patch`).
+3. **Sliding-Window State Journal for ADK Compaction Resilience (`v1.8`)**: Google ADK triggers conversation history compaction via `EventsCompactionConfig` once context accumulates beyond 14,336 tokens (approximately 15 conversational events). While compaction preserves system instructions and recent turns, intermediate localization evidence (exact file paths, line numbers, and pytest filter targets) can be lost. `v1.8` institutes a mandatory single-line state header at the start of every response:
    `[JOURNAL | Target: <file:lines> | Cause: <1-line root cause> | Test: <pytest target> | Phase: <Locate/Edit/Verify>]`
    By continually re-emitting this structured state line, the agent carries its localization hypothesis and verification target forward across arbitrary context compaction boundaries.
-4. **Automated Cross-File Consistency Validation**: `scripts/build_kaggle_submission.py` now enforces `validate_cross_file_consistency`, programmatically verifying that `eval_config.yaml` limits match prompt budget text and that unlisted tools are never referenced in prompt instructions.
+4. **Compound Turn-1 Reconnaissance (`v1.9`)**: In earlier versions, locating candidate source code and identifying corresponding test files required two separate `run_command` invocations. `v1.9` couples source localization and test suite discovery into a single compound bash command executed on Turn 1:
+   ```bash
+   rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*" && rg -l "<symbol_or_keyword>" tests/
+   ```
+   This immediately pairs the target implementation with its test harness in 1 tool call, saving valuable turns for the subsequent edit and verification phases.
+5. **Context-Expansion Recovery & Two-Stage Sibling Regression Verification (`v1.9`)**:
+   - **Context-Expansion Recovery on `edit_file` Mismatch**: If an initial `edit_file` call fails due to line-matching ambiguity or non-unique target strings, the agent is instructed to immediately invoke `read_file` with 5 extra surrounding lines to capture an unambiguous anchor block rather than wasting calls on identical retries.
+   - **Two-Stage Targeted Pytest Verification**: When testing a patch, the agent executes in two stages:
+     - **Stage 1 (Targeted Verification)**: Verifies the primary defect test using `pytest <path/to/test_file.py> -k "<test_name>" --tb=short -q --no-header`.
+     - **Stage 2 (Sibling Regression Check)**: Once Stage 1 passes, the agent runs the full test file (`pytest <path/to/test_file.py> --tb=short -q --no-header`) before calling `submit_patch`. This ensures the modification does not cause unintended collateral breakage across sibling tests or module-level imports.
+6. **Automated Cross-File Consistency Validation**: `scripts/build_kaggle_submission.py` enforces `validate_cross_file_consistency`, programmatically verifying that `eval_config.yaml` limits match prompt budget text and that unlisted tools are never referenced in prompt instructions.
 
 ---
 

@@ -100,8 +100,8 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         f"CRLF bytes detected in packaged file: {name}",
                     )
 
-    def test_build_submission_v1_8_configuration(self):
-        """Verify v1.8 submission uses 6-tool core, restored temperature (1.0), 45-call/7-min budget, and Sliding-Window Journal."""
+    def test_build_submission_v1_9_configuration(self):
+        """Verify v1.9 submission uses 6-tool core, restored temperature (1.0), 45-call/7-min budget, Sliding-Window Journal, Compound Turn-1 search, and Two-Stage Sibling Regression Pytest."""
         agent_data = load_yaml_with_includes(self.submission_dir / "agent.yaml")
         tools = agent_data.get("tools", [])
 
@@ -136,17 +136,38 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertEqual(thinking_cfg.get("thinking_budget"), 4096)
         self.assertTrue(thinking_cfg.get("include_thoughts"))
 
-        # 4. System prompt synchronized with 45 calls / 7 minutes, Call-12 deadline, [JOURNAL] rule, and Calls 12-44 refinement
+        # 4. System prompt synchronized with 45 calls / 7 minutes, Call-12 deadline, [JOURNAL] rule, Compound Turn-1 search, and Two-Stage Pytest Verification
         prompt_text = (self.submission_dir / "prompts" / "system.md").read_text(encoding="utf-8")
         self.assertIn("**45 tool calls** and **7 minutes**", prompt_text)
         self.assertIn("By your 12th tool call, you MUST have called `edit_file`", prompt_text)
         self.assertIn("[JOURNAL | Target: <file:lines> | Cause: <1-line root cause> | Test: <pytest target> | Phase: <Locate/Edit/Verify>]", prompt_text)
+        
+        # Compound Turn-1 Search (Source + Tests in 1 Call)
+        compound_search_cmd = 'rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*" && rg -l "<symbol_or_keyword>" tests/'
+        self.assertIn(compound_search_cmd, prompt_text)
+
+        # Context-expansion recovery on edit_file mismatch
+        self.assertIn("read_file", prompt_text)
+        self.assertIn("5 extra surrounding lines", prompt_text)
+        self.assertIn("capture a unique anchor block before retrying `edit_file`", prompt_text)
+
+        # Two-Stage Pytest Verification
         self.assertIn('pytest <path/to/test_file.py> -k "<test_name>" --tb=short -q --no-header', prompt_text)
-        self.assertIn("Post-Edit Syntax & Test Refinement Loop (Calls 12–44)", prompt_text)
+        self.assertIn('pytest <path/to/test_file.py> --tb=short -q --no-header', prompt_text)
+        self.assertIn("sibling tests in the same module", prompt_text)
+
+        # Refinement Loop and error handling
+        self.assertIn("Post-Edit Refinement Loop (Calls 12–44)", prompt_text)
         self.assertIn("SyntaxError", prompt_text)
         self.assertIn("TypeError", prompt_text)
-        self.assertIn('rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*"', prompt_text)
         self.assertNotIn("get_code_neighbors", prompt_text)
+
+        # Strictly 0 curly braces
+        self.assertNotIn("{", prompt_text)
+        self.assertNotIn("}", prompt_text)
+
+        # Cross-file consistency validator passes
+        validate_cross_file_consistency(agent_data, eval_data, prompt_text)
 
     def test_cross_file_budget_and_tool_consistency(self):
         """Verify cross-file consistency validator enforces sync between eval_config, agent.yaml, and system.md."""
