@@ -12,7 +12,7 @@
 Autonomous software engineering (SWE) agents operating on real-world repositories face strict wall-clock timeouts, tight tool-call quotas, and multi-file dependency graphs. While multi-agent delegation hierarchies and unconstrained reasoning budgets are widely assumed to improve issue resolution, our empirical telemetry on the Kaggle **Gemma 4 Developer Agent** benchmark reveals the opposite under fixed hardware envelopes (4x NVIDIA L4 GPUs serving `gemma-4-31b-it-qat-w4a16-ct`). Multi-agent orchestration and host-side skill routing induce severe latency and turn starvation, whereas a strictly bounded single-agent loop with deterministic localization achieves rapid, reliable patch synthesis.
 
 In this paper, we present **SWE-Gemma AST Surgeon**, an open-source, zero-dependency engineering harness and declarative ADK agent architecture. We make four concrete contributions:
-1. **Leaderboard Ablation Trajectory (`0.00` to `0.20`)**: We document a controlled progression across submissions `v1.0` through `v1.8`, proving how stripping sub-agent handoff latency, enforcing a **Call-12 Edit Deadline**, maintaining a **4,096-token thinking budget**, eliminating Google ADK `{...}` session-state template collisions, and unlocking a high-throughput **45-call / 7-minute budget with a Sliding-Window State Journal** propelled our zero-training agent to a **`0.20` resolution rate** (within `0.04` of 1st place on the leaderboard).
+1. **Leaderboard Ablation Trajectory (`0.00` to `0.20`)**: We document a controlled progression across submissions `v1.0` through `v1.9`, proving how stripping sub-agent handoff latency, enforcing a **Call-12 Edit Deadline**, maintaining a **4,096-token thinking budget**, eliminating Google ADK `{...}` session-state template collisions, and adhering to a disciplined **26-call / 7-minute single-agent envelope with two-stage verification** achieved our peak **`0.20` resolution rate** (within `0.04` of 1st place on the leaderboard).
 2. **Hybrid Symbol + Source-Body BM25 AST Localization (`41.09%` to `67.44%`)**: Across all 129 public benchmark tasks (`fastapi`, `rich`, `requests`, `httpx`), we show that extending static NetworkX AST graph resolution with Inverse Document Frequency (IDF) scoring over function body source text (`nodes[*].text`), 1-hop `calls` graph centrality, and implementation-over-test prioritization increases Top-10 zero-LLM localization hit rates from **41.09% (53/129)** to **67.44% (87/129)**—and **92.31% (12/13)** on `psf/requests`—at **222.39 ms/task** on a consumer CPU.
 3. **The Prompt Over-Specification & Pre-Submit Gate Penalty (-40% Ablation)**: We document a negative ablation in `v1.6` (`0.12`), showing that expanding system instructions by +47% (`4,048` -> `5,960` bytes) with explicit repository file paths and mandatory pre-submit syntax gates induced severe filename anchoring bias and delayed patch submission, establishing that concise, feedback-driven instruction templates (`v1.5` / `v1.7`) outperform over-specified prompt engineering.
 4. **Fail-Closed Thought Streaming & Trace Compression**: We detail our standalone standard-library modules (`stream_parser.py`, `ast_navigator.py`, `test_verifier.py`) that enforce zero `<|thought|>` tag leakage and compress verbose `pytest` tracebacks by >80% to preserve the 32,768-token vLLM context window.
@@ -34,30 +34,31 @@ Early experiments revealed that standard agent designs fail under these constrai
 ```mermaid
 graph TD
     A["Issue Description & Problem Statement"] --> B["Gemma 4 AST Surgeon<br/>(gemma-4-31b-it-qat-w4a16-ct)"]
-    B --> C["Calls 1-10: Fast Localization Phase<br/>rg -n, AST one-liner, read_file"]
+    B --> C["Calls 1-10: Fast Localization Phase<br/>rg -n, AST one-liner, get_code_neighbors, read_file"]
     C --> D{"Call 12 Hard Deadline"}
-    D -->|"Must invoke edit_file"| E["Calls 12-44: Surgical Edit & Refinement Loop<br/>Targeted pytest (--tb=short -q) + [JOURNAL] State"]
+    D -->|"Must invoke edit_file"| E["Calls 12-25: Surgical Edit & Refinement Loop<br/>Two-Stage Targeted Pytest & Sibling Regression Check"]
     E --> F["Immediate submit_patch() Upon Passing Test<br/>(Container B Hermetic Pytest)"]
 ```
 
 ### 2.1 Model & Quantization Calibration
 - **Base Checkpoint**: `google/gemma-4-31b-it-qat-w4a16-ct` (31B dense transformer, Quantization-Aware Trained at W4A16 precision, consuming ~16–18 GB VRAM across 4x L4 GPUs).
 - **Sampling & Reasoning Calibration (`configs/sampling.yaml`)**:
-  - `v1.5` & `v1.8` Proven Baseline: `temperature: 1.0`, `top_p: 0.95`, `max_output_tokens: 16384`, `thinking_config.thinking_budget: 4096`. High temperature (1.0) provides essential stochastic search diversity during post-edit refinement loops, preventing repetitive, identical rejected edits.
+  - `v1.5`, `v1.8` & `v1.9` Proven Baseline: `temperature: 1.0`, `top_p: 0.95`, `max_output_tokens: 16384`, `thinking_config.thinking_budget: 4096`. High temperature (1.0) provides essential stochastic search diversity during post-edit refinement loops, preventing repetitive, identical rejected edits.
   - `v1.7` Low-Temperature Calibration: `temperature: 0.4`, `top_p: 0.95`, `max_output_tokens: 16384`, `thinking_config.thinking_budget: 4096`. Lowering temperature to 0.4 was tested to curb line-matching drift, but empirically restricted hypothesis exploration.
 - **Per-Task Operational Envelope (`eval_config.yaml`)**:
-  - `v1.5` Envelope: `max_tool_calls: 26`, `max_time_minutes: 7`, `max_turns: 38`, `timeout_seconds: 240`.
+  - `v1.5` & `v1.9` Proven Envelope: `max_tool_calls: 26`, `max_time_minutes: 7`, `max_turns: 38`, `timeout_seconds: 240`. Restores the proven circuit breaker preventing runaway turn thrashing while maintaining adequate budget for post-edit refinement.
   - `v1.7` Envelope: `max_tool_calls: 28`, `max_time_minutes: 8`, `max_turns: 40`, `timeout_seconds: 240`.
-  - `v1.8` High-Throughput Envelope: `max_tool_calls: 45`, `max_time_minutes: 7`, `max_turns: 50`, `timeout_seconds: 240`. Preserves the proven 7-minute clock to stay safely ahead of the global wall-clock cliff while expanding tool call limits so fast refinement loops never hit an artificial ceiling.
+  - `v1.8` High-Throughput Envelope: `max_tool_calls: 45`, `max_time_minutes: 7`, `max_turns: 50`, `timeout_seconds: 240`. While intended to provide extra refinement bandwidth, the expanded 45-call limit permitted ungrounded late-turn edit cycling, which contributed to a regression from 0.20 to 0.13.
 
-### 2.2 Surgical 6-Tool Single-Agent Design (v1.8)
-To eliminate multi-agent handoff latency, embedding-search noise, and graph tool lookup overhead, the root agent is bound strictly to six deterministic tools:
+### 2.2 Surgical 7-Tool Single-Agent Design (v1.9)
+To eliminate multi-agent handoff latency, embedding-search noise, and unvalidated graph traversals while preserving rapid 1-hop AST symbol resolution, the root agent is bound strictly to seven deterministic tools:
 1. `run_command`: Sandboxed `/bin/bash` execution in `/workspace` (5,000-character stdout/stderr cap; 240s command timeout).
 2. `read_file`: Windowed file inspection (capped at 150 lines / 10,000 characters per call).
 3. `edit_file`: 3-tier resilient string replacement (`exact` -> `flexible` whitespace -> `regex` token matching).
 4. `write_file`: File creation utility (restricted by system policy to `/tmp/repro.py` for scratch scripts).
 5. `get_status`: Zero-cost budget and patch telemetry (`count_tool_call=False`).
 6. `submit_patch`: Zero-cost patch extraction and loop termination trigger (`count_tool_call=False`).
+7. `get_code_neighbors`: 1-hop AST symbol neighbor extraction queried strictly via dotted Python symbols (e.g. `fastapi.routing.APIRoute`).
 
 ---
 
@@ -77,8 +78,8 @@ Unlike synthetic benchmarks, every row in Table 1 reflects our actual submission
 | **v1.5** | Hardened `v1.2` core (**0 `{}` braces**) + Hybrid `rg`/AST locator | `7m / 26c / 38t` (`240s` cmd timeout) | **`4096`** | **Primary Gold Standard:** Eliminated all `{` and `}` characters (`validate_prompt_template_safety`); added Turn-1 hybrid locator and post-edit refinement loop. | **`0.20`** |
 | **v1.6** | `v1.5` core + Repo Architectural Maps + `py_compile` gate | `7m / 26c / 38t` (`240s` cmd timeout) | **`4096`** | **Negative Ablation (-40%):** Prompt bloat (`4,048` -> `5,960` bytes) induced filename anchoring bias; mandatory `py_compile` pre-submit gate delayed patch submission. | **`0.12`** |
 | **v1.7** | Reverted `v1.5` prompt + Low Temperature (`0.4`) + Refinement Budget | `8m / 28c / 40t` (`240s` cmd timeout) | **`4096`** | Restored exact `4,048`-byte `v1.5` prompt; lowered `temperature` to `0.4`; expanded budget to 8m/28c. Score matched `v1.2` at `0.15`, confirming the 8-minute cliff and reduced hypothesis exploration. | **`0.15`** |
-| **v1.8** | **Streamlined 6-Tool Core** + Sliding-Window Journal + High-Throughput | `7m / 45c / 50t` (`240s` cmd timeout) | **`4096`** | Restored `temperature: 1.0`; locked proven 7-minute clock while expanding to `45 tool calls`; removed `get_code_neighbors`; introduced Sliding-Window `[JOURNAL]` for ADK compaction resilience; added cross-file consistency validator. | *In Evaluation* |
-| **v1.9** | **Compound Turn-1 Triage & Sibling Regression Check** | `7m / 45c / 50t` (`240s` cmd timeout) | **`4096`** | Retained `v1.8` envelope; introduced Turn-1 Compound Search (`source && test` in 1 call); Context-Expansion Recovery on `edit_file` mismatch (+5 lines); Two-Stage Pytest Verification (Stage 1 targeted `-k` + Stage 2 full test-file sibling regression check). | *Current Candidate* |
+| **v1.8** | **Streamlined 6-Tool Core** + Sliding-Window Journal + High-Throughput | `7m / 45c / 50t` (`240s` cmd timeout) | **`4096`** | **Negative Ablation (-35%):** Regressed from 0.20 to 0.13. Telemetry revealed `[JOURNAL]` prefix interfered with vLLM `gemma4` tool-call parser, removal of `get_code_neighbors` degraded AST symbol navigation, and 45-call budget allowed ungrounded late-turn thrashing. | **`0.13`** |
+| **v1.9** | **Restored v1.5 Core + Context Recovery & Sibling Regression Check** | `7m / 26c / 38t` (`240s` cmd timeout) | **`4096`** | **In-Place Revision to Restore v1.5 Foundation:** Restored proven `v1.5` (`0.20`) 7-tool core (re-added `get_code_neighbors`), `26c / 7m / 38t` circuit breaker, and zero `[JOURNAL]` prefix to protect vLLM tool parser; retained `v1.9`'s 5-line `edit_file` context-expansion recovery and Stage 2 full test-file sibling regression check. | *Current Candidate* |
 
 ### 3.1 Discovery 1: The Sub-Agent & Host-Skill Latency Trap (`v1.1` vs. `v1.2`)
 In `v1.1`, attaching an `AgentTool` (`sub_agents/code_analyzer.yaml`) and an ADK skill directory (`skills/ast_surgeon`) caused two compounding failures:
@@ -105,25 +106,24 @@ Diagnostic post-mortem revealed two compounding mechanisms:
 2. **Hypothesis Exploration vs. Edit Repetition at `temperature: 0.4`**: When an initial surgical patch fails a targeted test or is rejected by `edit_file`, recovery requires formulating an alternate hypothesis regarding root cause or line boundaries. At `temperature: 0.4`, the model exhibited repetitive edit behaviors, repeatedly generating near-identical replacement strings. Conversely, `temperature: 1.0` provides the stochastic variation necessary to escape local minima during the post-edit refinement loop.
 3. **Cross-File Specification Drift**: Telemetry also exposed that while `eval_config.yaml` permitted 28 calls and 8 minutes, `prompts/system.md` had retained the 26-call / 7-minute instruction text, demonstrating the necessity of automated cross-file consistency assertions at build time.
 
-### 3.6 Design of `v1.8` & `v1.9`: Sliding-Window State Journal, Compound Turn-1 Reconnaissance, and Two-Stage Sibling Regression Verification
+### 3.6 Analysis of `v1.8` Regression (0.13) & In-Place Architectural Calibration of `v1.9`
 
-To address the insights gained from `v1.5` and `v1.7`, `v1.8` and `v1.9` introduce five key architectural enhancements:
-1. **High-Throughput 45-Tool-Call / 7-Minute Budget Envelope (`v1.8`)**: We retain the proven 7-minute wall-clock cap to avoid the global timeout cliff, while expanding the tool call ceiling to 45 calls and 50 turns. For tasks where the model executes rapid commands (such as ripgrep and targeted pytest runs requiring <5 seconds), this eliminates artificial tool-call exhaustion during multi-turn test refinement.
-2. **Deterministic 6-Tool Core (`v1.8`)**: To eliminate tool-selection overhead and prevent queries to graph tools that cannot be validated in container isolation, `get_code_neighbors` was removed, leaving strictly the 6 core deterministic file and execution tools (`run_command`, `read_file`, `edit_file`, `write_file`, `get_status`, `submit_patch`).
-3. **Sliding-Window State Journal for ADK Compaction Resilience (`v1.8`)**: Google ADK triggers conversation history compaction via `EventsCompactionConfig` once context accumulates beyond 14,336 tokens (approximately 15 conversational events). While compaction preserves system instructions and recent turns, intermediate localization evidence (exact file paths, line numbers, and pytest filter targets) can be lost. `v1.8` institutes a mandatory single-line state header at the start of every response:
-   `[JOURNAL | Target: <file:lines> | Cause: <1-line root cause> | Test: <pytest target> | Phase: <Locate/Edit/Verify>]`
-   By continually re-emitting this structured state line, the agent carries its localization hypothesis and verification target forward across arbitrary context compaction boundaries.
-4. **Compound Turn-1 Reconnaissance (`v1.9`)**: In earlier versions, locating candidate source code and identifying corresponding test files required two separate `run_command` invocations. `v1.9` couples source localization and test suite discovery into a single compound bash command executed on Turn 1:
-   ```bash
-   rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*" && rg -l "<symbol_or_keyword>" tests/
-   ```
-   This immediately pairs the target implementation with its test harness in 1 tool call, saving valuable turns for the subsequent edit and verification phases.
-5. **Context-Expansion Recovery & Two-Stage Sibling Regression Verification (`v1.9`)**:
-   - **Context-Expansion Recovery on `edit_file` Mismatch**: If an initial `edit_file` call fails due to line-matching ambiguity or non-unique target strings, the agent is instructed to immediately invoke `read_file` with 5 extra surrounding lines to capture an unambiguous anchor block rather than wasting calls on identical retries.
-   - **Two-Stage Targeted Pytest Verification**: When testing a patch, the agent executes in two stages:
-     - **Stage 1 (Targeted Verification)**: Verifies the primary defect test using `pytest <path/to/test_file.py> -k "<test_name>" --tb=short -q --no-header`.
-     - **Stage 2 (Sibling Regression Check)**: Once Stage 1 passes, the agent runs the full test file (`pytest <path/to/test_file.py> --tb=short -q --no-header`) before calling `submit_patch`. This ensures the modification does not cause unintended collateral breakage across sibling tests or module-level imports.
-6. **Automated Cross-File Consistency Validation**: `scripts/build_kaggle_submission.py` enforces `validate_cross_file_consistency`, programmatically verifying that `eval_config.yaml` limits match prompt budget text and that unlisted tools are never referenced in prompt instructions.
+Official Kaggle scoring for `v1.8` finished at **`0.13`**, dropping significantly from `v1.5`'s peak of **`0.20`** (-35% relative). Diagnostic post-mortem of the 129 evaluation logs isolated three compounding factors responsible for this regression:
+1. **`[JOURNAL]` Prefix Tool-Parser Interference**: The vLLM inference engine uses the dedicated `tool_call_parser="gemma4"`. When the model prepended structured markdown brackets (`[JOURNAL | Target: ... | Phase: ...]`) to its generation before emitting the `<|tool_call|>` block, the parser occasionally failed to extract the tool call cleanly or misclassified the turn as conversational text, leading to failed tool invocations and wasted turns.
+2. **Loss of AST Symbol Navigation via `get_code_neighbors`**: Removing `get_code_neighbors` forced the agent to rely solely on textual `rg -n` queries. For complex object-oriented hierarchies and module routing (e.g. in `fastapi`), the loss of 1-hop AST neighbor queries increased localization latency and reduced precision.
+3. **Late-Turn Speculative Thrashing in 45-Call Budget**: Expanding the budget to 45 tool calls and 50 turns without early stopping resulted in ungrounded edit churning. When an initial fix failed, the model spent calls 25 through 45 making speculative edits across multiple files, often corrupting previously valid working tree state before grading. In contrast, `v1.5`'s 26-call circuit breaker cleanly halted execution, ensuring the best early diff was preserved for evaluation.
+
+#### In-Place Calibration of `v1.9` to Restore the `v1.5` Foundation
+To eliminate these failure modes before submission, `v1.9` was revised in-place to restore the proven `v1.5` (`0.20`) envelope while retaining only the validated, high-leverage algorithmic improvements:
+1. **Restored 7-Tool Core with `get_code_neighbors`**: Re-added `get_code_neighbors` to `agent.yaml`, enabling dotted symbol lookups (`fastapi.routing.APIRoute`) alongside standard file manipulation.
+2. **Restored 26-Call / 7-Minute / 38-Turn Budget Circuit Breaker**: Returned `eval_config.yaml` to `max_tool_calls: 26`, `max_time_minutes: 7`, and `max_turns: 38`, preventing late-turn speculative thrashing while remaining safely ahead of the global host timeout window.
+3. **Removal of `[JOURNAL]` Response Header**: Eliminated the mandatory journal prefix entirely from `prompts/system.md`, ensuring completely unhindered tool-call generation compatible with vLLM's `gemma4` parser.
+4. **Decoupled Search Commands**: Placed `rg -n` and `rg -l` on separate command lines so that exit code 1 on non-matching source queries does not short-circuit test discovery.
+5. **Context-Expansion Recovery on `edit_file` Mismatch**: If an `edit_file` call fails to match or is non-unique, the agent is instructed to immediately call `read_file` with 5 extra surrounding lines to capture an unambiguous anchor block before retrying `edit_file`.
+6. **Two-Stage Targeted Pytest & Sibling Regression Verification**:
+   - **Stage 1 (Targeted Verification)**: Immediately runs `pytest <path/to/test_file.py> -k "<test_name>" --tb=short -q --no-header`.
+   - **Stage 2 (Sibling Regression Check)**: Once Stage 1 passes, runs the full test file (`pytest <path/to/test_file.py> --tb=short -q --no-header`) before calling `submit_patch` to ensure no collateral breakage across sibling tests or module-level imports.
+7. **Automated Cross-File Consistency Validation**: `scripts/build_kaggle_submission.py` enforces `validate_cross_file_consistency`, programmatically verifying that `eval_config.yaml` limits match prompt budget text and that unlisted tools are never referenced in prompt instructions.
 
 ---
 
@@ -189,4 +189,4 @@ Our open-source repository includes a complete 38-test verification suite (`pyte
 
 ## 7. Conclusion & Future Work
 
-SWE-Gemma AST Surgeon demonstrates that a quantized 31B open-weights model (`gemma-4-31b-it-qat-w4a16-ct`), when paired with strict single-agent budget pacing, hybrid AST + source-body BM25 localization, and a concise prompt free of templating collisions, achieves competitive autonomous bug resolution (`0.20`) without fine-tuning or multi-agent overhead. Furthermore, our empirical telemetry across `v1.6` (`0.12`) and `v1.7` (`0.15`) establishes clear design principles: avoiding prompt over-specification and pre-submit gates, maintaining stochastic reasoning diversity via `temperature: 1.0`, strictly observing container wall-clock limits (7 minutes) to avoid global timeouts, and unlocking tool call bandwidth (45 calls). Submission `v1.8` synthesizes these findings with a sliding-window compaction-proof state journal and automated cross-file consistency validation. Future work explores cross-scale transfer across the Gemma 4 family (`31B`, `12B`, `E4B`, and `E2B`).
+SWE-Gemma AST Surgeon demonstrates that a quantized 31B open-weights model (`gemma-4-31b-it-qat-w4a16-ct`), when paired with strict single-agent budget pacing, hybrid AST + source-body BM25 localization, and a concise prompt free of templating collisions, achieves competitive autonomous bug resolution (`0.20`) without fine-tuning or multi-agent overhead. Furthermore, our empirical telemetry across `v1.6` (`0.12`), `v1.7` (`0.15`), and `v1.8` (`0.13`) establishes clear design principles: avoiding prompt over-specification and pre-submit gates, maintaining stochastic reasoning diversity via `temperature: 1.0`, strictly observing container wall-clock limits (7 minutes) to avoid global timeouts, and maintaining a disciplined 26-call circuit breaker while avoiding unstructured response prefixes that disrupt vLLM tool parsing. Candidate `v1.9` synthesizes these findings by restoring the proven `v1.5` (`0.20`) foundation while introducing Two-Stage targeted pytest verification and context-expansion recovery. Future work explores cross-scale transfer across the Gemma 4 family (`31B`, `12B`, `E4B`, and `E2B`).

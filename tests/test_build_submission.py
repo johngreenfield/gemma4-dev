@@ -101,11 +101,11 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                     )
 
     def test_build_submission_v1_9_configuration(self):
-        """Verify v1.9 submission uses 6-tool core, restored temperature (1.0), 45-call/7-min budget, Sliding-Window Journal, Compound Turn-1 search, and Two-Stage Sibling Regression Pytest."""
+        """Verify v1.9 submission restores v1.5 7-tool core and 26-call/7-min budget with get_code_neighbors, no [JOURNAL], 5-line context recovery, and Stage 2 sibling regression check."""
         agent_data = load_yaml_with_includes(self.submission_dir / "agent.yaml")
         tools = agent_data.get("tools", [])
 
-        # 1. Exact 6 tools (get_code_neighbors removed)
+        # 1. Exact 7 tools (get_code_neighbors restored)
         expected_tools = [
             "run_command",
             "read_file",
@@ -113,19 +113,20 @@ class TestBuildKaggleSubmission(unittest.TestCase):
             "write_file",
             "get_status",
             "submit_patch",
+            "get_code_neighbors",
         ]
         self.assertEqual(tools, expected_tools)
-        self.assertNotIn("get_code_neighbors", tools)
+        self.assertIn("get_code_neighbors", tools)
         self.assertNotIn("search_similar_code", tools)
         self.assertNotIn("get_code_subgraph", tools)
 
-        # 2. Operational budgets updated in eval_config.yaml (45 calls, 7 minutes, 50 turns)
+        # 2. Operational budgets updated in eval_config.yaml (26 calls, 7 minutes, 38 turns)
         eval_data = load_yaml_with_includes(self.submission_dir / "eval_config.yaml")
         eval_cfg = eval_data.get("evaluation", {})
         self.assertEqual(eval_cfg.get("timeout_seconds"), 240)
-        self.assertEqual(eval_cfg.get("max_tool_calls"), 45)
+        self.assertEqual(eval_cfg.get("max_tool_calls"), 26)
         self.assertEqual(eval_cfg.get("max_time_minutes"), 7)
-        self.assertEqual(eval_cfg.get("max_turns"), 50)
+        self.assertEqual(eval_cfg.get("max_turns"), 38)
 
         # 3. Sampling config restored to v1.5 proven temperature 1.0 and thinking_budget 4096
         sampling_data = load_yaml_with_includes(self.submission_dir / "configs" / "sampling.yaml")
@@ -136,15 +137,13 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertEqual(thinking_cfg.get("thinking_budget"), 4096)
         self.assertTrue(thinking_cfg.get("include_thoughts"))
 
-        # 4. System prompt synchronized with 45 calls / 7 minutes, Call-12 deadline, [JOURNAL] rule, Compound Turn-1 search, and Two-Stage Pytest Verification
+        # 4. System prompt synchronized with 26 calls / 7 minutes, Call-12 deadline, get_code_neighbors, no [JOURNAL], and Two-Stage Pytest Verification
         prompt_text = (self.submission_dir / "prompts" / "system.md").read_text(encoding="utf-8")
-        self.assertIn("**45 tool calls** and **7 minutes**", prompt_text)
+        self.assertIn("**26 tool calls** and **7 minutes**", prompt_text)
+        self.assertIn("26-tool-call and 7-minute budget", prompt_text)
         self.assertIn("By your 12th tool call, you MUST have called `edit_file`", prompt_text)
-        self.assertIn("[JOURNAL | Target: <file:lines> | Cause: <1-line root cause> | Test: <pytest target> | Phase: <Locate/Edit/Verify>]", prompt_text)
-        
-        # Compound Turn-1 Search (Source + Tests in 1 Call)
-        compound_search_cmd = 'rg -n "<symbol_or_keyword>" --glob "*.py" --glob "!tests/*" && rg -l "<symbol_or_keyword>" tests/'
-        self.assertIn(compound_search_cmd, prompt_text)
+        self.assertNotIn("[JOURNAL", prompt_text)
+        self.assertIn("get_code_neighbors", prompt_text)
 
         # Context-expansion recovery on edit_file mismatch
         self.assertIn("read_file", prompt_text)
@@ -157,10 +156,9 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertIn("sibling tests in the same module", prompt_text)
 
         # Refinement Loop and error handling
-        self.assertIn("Post-Edit Refinement Loop (Calls 12–44)", prompt_text)
+        self.assertIn("Post-Edit Refinement Loop (Calls 12–25)", prompt_text)
         self.assertIn("SyntaxError", prompt_text)
         self.assertIn("TypeError", prompt_text)
-        self.assertNotIn("get_code_neighbors", prompt_text)
 
         # Strictly 0 curly braces
         self.assertNotIn("{", prompt_text)
@@ -277,6 +275,7 @@ tools:
   - run_command
   - read_file
   - edit_file
+  - get_code_neighbors
   - agent_tool:
       config_path: sub_agents/code_analyzer.yaml
 skills:
