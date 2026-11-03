@@ -100,12 +100,12 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         f"CRLF bytes detected in packaged file: {name}",
                     )
 
-    def test_build_submission_v1_9_configuration(self):
-        """Verify v1.9 submission restores v1.5 7-tool core and 26-call/7-min budget with get_code_neighbors, no [JOURNAL], 5-line context recovery, and Stage 2 sibling regression check."""
+    def test_build_submission_v1_20_configuration(self):
+        """Verify v1.20 submission configuration: 7 tools, 28 calls / 7 min / 35 turns, temp 0.2, tokens 6144, Call 10 deadline."""
         agent_data = load_yaml_with_includes(self.submission_dir / "agent.yaml")
         tools = agent_data.get("tools", [])
 
-        # 1. Exact 7 tools (get_code_neighbors restored)
+        # 1. Exact 7 tools (get_code_neighbors retained for schema consistency)
         expected_tools = [
             "run_command",
             "read_file",
@@ -120,45 +120,37 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertNotIn("search_similar_code", tools)
         self.assertNotIn("get_code_subgraph", tools)
 
-        # 2. Operational budgets updated in eval_config.yaml (26 calls, 7 minutes, 38 turns)
+        # 2. Operational budgets updated in eval_config.yaml (28 calls, 7 minutes, 35 turns, 180s timeout)
         eval_data = load_yaml_with_includes(self.submission_dir / "eval_config.yaml")
         eval_cfg = eval_data.get("evaluation", {})
-        self.assertEqual(eval_cfg.get("timeout_seconds"), 240)
-        self.assertEqual(eval_cfg.get("max_tool_calls"), 26)
+        self.assertEqual(eval_cfg.get("timeout_seconds"), 180)
+        self.assertEqual(eval_cfg.get("max_tool_calls"), 28)
         self.assertEqual(eval_cfg.get("max_time_minutes"), 7)
-        self.assertEqual(eval_cfg.get("max_turns"), 38)
+        self.assertEqual(eval_cfg.get("max_turns"), 35)
 
-        # 3. Sampling config restored to v1.5 proven temperature 1.0 and thinking_budget 4096
+        # 3. Sampling config updated to temperature 0.2 and max_output_tokens 6144
         sampling_data = load_yaml_with_includes(self.submission_dir / "configs" / "sampling.yaml")
-        self.assertEqual(sampling_data.get("temperature"), 1.0)
+        self.assertEqual(sampling_data.get("temperature"), 0.2)
         self.assertEqual(sampling_data.get("top_p"), 0.95)
-        self.assertEqual(sampling_data.get("max_output_tokens"), 16384)
+        self.assertEqual(sampling_data.get("max_output_tokens"), 6144)
         thinking_cfg = sampling_data.get("thinking_config", {})
         self.assertEqual(thinking_cfg.get("thinking_budget"), 4096)
         self.assertTrue(thinking_cfg.get("include_thoughts"))
 
-        # 4. System prompt synchronized with 26 calls / 7 minutes, Call-12 deadline, get_code_neighbors, no [JOURNAL], and Two-Stage Pytest Verification
+        # 4. System prompt synchronized with 28 calls / 7 minutes, Call-10 deadline, and 1-strike fallback
         prompt_text = (self.submission_dir / "prompts" / "system.md").read_text(encoding="utf-8")
-        self.assertIn("**26 tool calls** and **7 minutes**", prompt_text)
-        self.assertIn("26-tool-call and 7-minute budget", prompt_text)
-        self.assertIn("By your 12th tool call, you MUST have called `edit_file`", prompt_text)
-        self.assertNotIn("[JOURNAL", prompt_text)
+        self.assertIn("**28 tool calls** and **7 minutes**", prompt_text)
+        self.assertIn("CRITICAL DEADLINE (First Edit by Call 10)", prompt_text)
+        self.assertIn("Do NOT write visible conversational text, markdown summaries, or `[JOURNAL]` blocks", prompt_text)
         self.assertIn("get_code_neighbors", prompt_text)
 
-        # Context-expansion recovery on edit_file mismatch
-        self.assertIn("read_file", prompt_text)
-        self.assertIn("5 extra surrounding lines", prompt_text)
-        self.assertIn("capture a unique anchor block before retrying `edit_file`", prompt_text)
+        # Backtick-safe editing protocol & 1-strike python fallback
+        self.assertIn("CRITICAL BACKTICK PARSER RULE", prompt_text)
+        self.assertIn("1-Strike Fallback to `run_command` Python Patch", prompt_text)
 
-        # Two-Stage Pytest Verification
-        self.assertIn('pytest <path/to/test_file.py> -k "<test_name>" --tb=short -q --no-header', prompt_text)
-        self.assertIn('pytest <path/to/test_file.py> --tb=short -q --no-header', prompt_text)
-        self.assertIn("sibling tests in the same module", prompt_text)
-
-        # Refinement Loop and error handling
-        self.assertIn("Post-Edit Refinement Loop (Calls 12–25)", prompt_text)
-        self.assertIn("SyntaxError", prompt_text)
-        self.assertIn("TypeError", prompt_text)
+        # One-shot verification
+        self.assertIn("One-Shot Verification & Immediate Submit", prompt_text)
+        self.assertIn("Single Combined Verification Command", prompt_text)
 
         # Strictly 0 curly braces
         self.assertNotIn("{", prompt_text)
@@ -205,8 +197,8 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         agent_with_neighbors = {"tools": agent_cfg["tools"] + ["get_code_neighbors"]}
         validate_cross_file_consistency(agent_with_neighbors, eval_cfg, undeclared_prompt)
 
-    def test_reverted_v1_5_prompt_invariants(self):
-        """Verify prompts/system.md is restored to exact v1.5 prompt with zero prompt bloat and zero pre-submit gates."""
+    def test_v1_20_prompt_invariants(self):
+        """Verify prompts/system.md adheres to v1.20 prompt invariants."""
         prompt_path = self.submission_dir / "prompts" / "system.md"
         prompt_text = prompt_path.read_text(encoding="utf-8")
 
@@ -215,16 +207,15 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertNotIn("}", prompt_text, "Found '}' in system.md")
         validate_prompt_template_safety(prompt_text)
 
-        # 2. Reverted v1.6 prompt bloat: zero hardcoded repo filename lists (avoiding filename anchoring bias)
-        self.assertNotIn("AsyncClient", prompt_text)
+        # 2. Zero hardcoded repo filename lists (avoiding filename anchoring bias)
         self.assertNotIn("httpx/_client.py", prompt_text)
         self.assertNotIn("src/requests/", prompt_text)
         self.assertNotIn("fastapi/routing.py", prompt_text)
         self.assertNotIn("rich/console.py", prompt_text)
 
-        # 3. Reverted v1.6 pre-submit gate and recovery bloat (avoiding turn starvation / delayed submission)
-        self.assertNotIn("py_compile", prompt_text)
-        self.assertNotIn("git status -s", prompt_text)
+        # 3. v1.20 verification and status checks
+        self.assertIn("py_compile", prompt_text)
+        self.assertIn("git status -s", prompt_text)
         self.assertNotIn("IndentationError", prompt_text)
         self.assertNotIn("FileEditError", prompt_text)
 
