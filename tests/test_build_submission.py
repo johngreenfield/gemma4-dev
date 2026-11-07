@@ -100,8 +100,8 @@ class TestBuildKaggleSubmission(unittest.TestCase):
                         f"CRLF bytes detected in packaged file: {name}",
                     )
 
-    def test_build_submission_v1_21_configuration(self):
-        """Verify v1.21 submission configuration: 7 tools, 26 calls / 7 min / 38 turns, temp 1.0, tokens 6144, Call 12 deadline."""
+    def test_build_submission_v1_22_configuration(self):
+        """Verify v1.22 submission configuration: 7 tools, 36 calls / 7 min / 42 turns, temp 1.0, tokens 16384, Call 12 deadline."""
         agent_data = load_yaml_with_includes(self.submission_dir / "agent.yaml")
         tools = agent_data.get("tools", [])
 
@@ -120,36 +120,36 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertNotIn("search_similar_code", tools)
         self.assertNotIn("get_code_subgraph", tools)
 
-        # 2. Operational budgets updated in eval_config.yaml (26 calls, 7 minutes, 38 turns, 240s timeout)
+        # 2. Operational budgets updated in eval_config.yaml (36 calls, 7 minutes, 42 turns, 240s timeout)
         eval_data = load_yaml_with_includes(self.submission_dir / "eval_config.yaml")
         eval_cfg = eval_data.get("evaluation", {})
         self.assertEqual(eval_cfg.get("timeout_seconds"), 240)
-        self.assertEqual(eval_cfg.get("max_tool_calls"), 26)
+        self.assertEqual(eval_cfg.get("max_tool_calls"), 36)
         self.assertEqual(eval_cfg.get("max_time_minutes"), 7)
-        self.assertEqual(eval_cfg.get("max_turns"), 38)
+        self.assertEqual(eval_cfg.get("max_turns"), 42)
 
-        # 3. Sampling config updated to temperature 1.0 and max_output_tokens 6144
+        # 3. Sampling config updated to temperature 1.0 and max_output_tokens 16384
         sampling_data = load_yaml_with_includes(self.submission_dir / "configs" / "sampling.yaml")
         self.assertEqual(sampling_data.get("temperature"), 1.0)
         self.assertEqual(sampling_data.get("top_p"), 0.95)
-        self.assertEqual(sampling_data.get("max_output_tokens"), 6144)
+        self.assertEqual(sampling_data.get("max_output_tokens"), 16384)
         thinking_cfg = sampling_data.get("thinking_config", {})
         self.assertEqual(thinking_cfg.get("thinking_budget"), 4096)
         self.assertTrue(thinking_cfg.get("include_thoughts"))
 
-        # 4. System prompt synchronized with 26 calls / 7 minutes, Call-12 deadline, backtick rule, and wheel immunity
+        # 4. System prompt synchronized with 36 calls / 7 minutes, Call-12 deadline, backtick rule, and path safety
         prompt_text = (self.submission_dir / "prompts" / "system.md").read_text(encoding="utf-8")
-        self.assertIn("**26 tool calls** and **7 minutes**", prompt_text)
+        self.assertIn("**36 tool calls** and **7 minutes**", prompt_text)
         self.assertIn("CRITICAL DEADLINE (12th Tool Call)", prompt_text)
         self.assertIn("get_code_neighbors", prompt_text)
 
         # Backtick-safe editing protocol & 1-strike python fallback
-        self.assertIn("Exclude Long Docstrings & Backticks", prompt_text)
+        self.assertIn("Exclude Backticks & Long Docstrings", prompt_text)
         self.assertIn("1-Strike Fallback to `run_command` Python Patch", prompt_text)
 
-        # Targeted testing & wheel immunity
-        self.assertIn("Ignore Missing Sandbox Test Wheels", prompt_text)
-        self.assertIn("Targeted Pytest with Compact Tracebacks", prompt_text)
+        # Targeted testing & path safety
+        self.assertIn("Always Run Existing Targeted Pytest Files First", prompt_text)
+        self.assertIn("NEVER Call `write_file` on `/tmp/...`", prompt_text)
 
         # Strictly 0 curly braces
         self.assertNotIn("{", prompt_text)
@@ -196,8 +196,8 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         agent_with_neighbors = {"tools": agent_cfg["tools"] + ["get_code_neighbors"]}
         validate_cross_file_consistency(agent_with_neighbors, eval_cfg, undeclared_prompt)
 
-    def test_v1_21_prompt_invariants(self):
-        """Verify prompts/system.md adheres to v1.21 prompt invariants."""
+    def test_v1_22_prompt_invariants(self):
+        """Verify prompts/system.md adheres to v1.22 prompt invariants."""
         prompt_path = self.submission_dir / "prompts" / "system.md"
         prompt_text = prompt_path.read_text(encoding="utf-8")
 
@@ -206,14 +206,14 @@ class TestBuildKaggleSubmission(unittest.TestCase):
         self.assertNotIn("}", prompt_text, "Found '}' in system.md")
         validate_prompt_template_safety(prompt_text)
 
-        # 2. Zero hardcoded repo filename lists (avoiding filename anchoring bias)
+        # 2. Avoid anchoring bias to specific implementation modules
         self.assertNotIn("httpx/_client.py", prompt_text)
-        self.assertNotIn("src/requests/", prompt_text)
         self.assertNotIn("fastapi/routing.py", prompt_text)
         self.assertNotIn("rich/console.py", prompt_text)
 
-        # 3. v1.21 verification and error checks
-        self.assertIn("py_compile", prompt_text)
+        # 3. v1.22 verification and path safety checks
+        self.assertIn("PYTHONPATH=src:.", prompt_text)
+        self.assertIn("Path traversal detected", prompt_text)
         self.assertNotIn("IndentationError", prompt_text)
         self.assertNotIn("FileEditError", prompt_text)
 
