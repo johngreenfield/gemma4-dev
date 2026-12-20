@@ -1,6 +1,6 @@
 ## Description:
 
-Autonomous software engineering runbook and zero-dependency CLI toolkit for Google Gemma 4 (Locate -> Anchor -> Patch -> Verify). Combines hybrid Ripgrep/AST localization, session-scoped compaction anchors, 1-strike backtick-safe Python patching, dual-stage test verification, and fail-closed thought stream parsing.
+Gemma 4 coding toolkit: ripgrep/AST search, isolated session anchors, safe patching, dual-stage test verification, and <thought> stream parsing.
 
 This skill is ready for commercial/non-commercial use.
 
@@ -28,13 +28,12 @@ Mitigation: Keep thought output restricted to developer-only tools and use `scri
 
 Risk: Automated code patching or test execution modifies local files or executes repository test suites.
 
-Mitigation: `scripts/safe_patcher.py` enforces exact single-match replacement and optional pre-write syntax checking, while `scripts/test_verifier.py` supports diff guardrails and explicit `--cmd` overrides.
+Mitigation: `scripts/safe_patcher.py` enforces exact single-match replacement, optional workspace containment, and pre-write `ast.parse()` syntax checking, while `scripts/test_verifier.py` enforces `shell=False`, allowlisted test runners, and diff guardrails.
 
 ## Reference(s):
 
 - [Competition Mechanisms & Local Model Tuning](references/competition-tuning.md)
 - [Gemma 4 Hardware Sizing and VRAM Matrix](references/hardware-sizing.md)
-- [Gemma 4 Native Multimodal Integration](references/multimodal.md)
 - [ClawHub skill release page](https://clawhub.ai/johngreenfield/skills/gemma4-dev)
 
 ## Skill Output:
@@ -49,7 +48,7 @@ Mitigation: `scripts/safe_patcher.py` enforces exact single-match replacement an
 
 ## Skill Version(s):
 
-2.0.0
+2.0.1
 
 ## Ethical Considerations:
 

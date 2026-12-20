@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -215,6 +216,37 @@ class TestAstNavigator(unittest.TestCase):
             self.assertGreaterEqual(len(loc["resolved"]), 1)
             self.assertEqual(loc["resolved"][0]["file"], "pkg/headers.py")
             self.assertIn("tests/test_headers.py", loc["test_files"])
+
+    def test_rg_option_injection_prevented_for_leading_hyphen_queries(self):
+        """Leading-hyphen patterns like --pre=echo or -e must be passed via -e <pat> -- ."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            (ws / "sample.py").write_text("FLAG = '--pre=echo'\nOPT = '-e'\n", encoding="utf-8")
+
+            captured_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                res = mock.MagicMock()
+                res.returncode = 0
+                res.stdout = "sample.py:1:FLAG = '--pre=echo'\n"
+                return res
+
+            with mock.patch("scripts.ast_navigator.shutil.which", return_value="/usr/bin/rg"):
+                with mock.patch("scripts.ast_navigator.subprocess.run", side_effect=fake_run):
+                    for payload in ["--pre=echo", "-e"]:
+                        out = search_workspace(ws, payload, prefer_rg=True)
+                        self.assertEqual(out["backend"], "rg")
+
+            self.assertEqual(len(captured_cmds), 2)
+            for cmd, payload in zip(captured_cmds, ["--pre=echo", "-e"]):
+                self.assertEqual(cmd[-4:], ["-e", payload, "--", "."])
+
+            # Python fallback also treats leading-hyphen patterns strictly as search data
+            py_res = search_workspace(ws, "--pre=echo", literal=True, prefer_rg=False)
+            self.assertEqual(py_res["backend"], "python")
+            self.assertEqual(len(py_res["impl_hits"]), 1)
+            self.assertEqual(py_res["impl_hits"][0]["file"], "sample.py")
 
 
 if __name__ == "__main__":

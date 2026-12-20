@@ -9,6 +9,7 @@ Uses strictly the Python standard library and reads zero environment variables.
 """
 
 import argparse
+import ast
 import json
 import os
 from pathlib import Path
@@ -28,10 +29,25 @@ def _expand_backticks(text: str, token: Optional[str]) -> str:
 
 def _check_python_syntax(source: str, filename: str) -> Optional[str]:
     try:
-        compile(source, filename, "exec")
+        ast.parse(source, filename=filename)
         return None
     except SyntaxError as exc:
         return f"SyntaxError at line {exc.lineno}, col {exc.offset}: {exc.msg}"
+
+
+def _resolve_target_path(
+    file_path: Union[str, Path],
+    workspace: Optional[Union[str, Path]] = None,
+) -> tuple[Optional[Path], Optional[str]]:
+    raw = Path(file_path)
+    if workspace is None:
+        return raw, None
+
+    ws_root = Path(workspace).resolve()
+    candidate = (ws_root / raw).resolve() if not raw.is_absolute() else raw.resolve()
+    if not candidate.is_relative_to(ws_root):
+        return None, f"Target path '{raw.as_posix()}' resolves outside workspace '{ws_root.as_posix()}'"
+    return candidate, None
 
 
 def apply_patch(
@@ -42,17 +58,28 @@ def apply_patch(
     backtick_token: Optional[str] = None,
     check_syntax: bool = False,
     preserve_lf: bool = True,
+    workspace: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Applies an exact single-match replacement to file_path.
 
     Guarantees:
+      - Enforces workspace containment when workspace is specified.
       - Fails closed if old_text occurs 0 times or >1 times (never silent partial edits).
       - Optional backtick token substitution (e.g. [[BACKTICK]] -> '`').
-      - Optional Python syntax validation before writing to disk.
+      - Optional Python syntax validation via ast.parse() before writing to disk.
       - Atomic file replacement with LF line-ending preservation.
     """
-    target = Path(file_path)
+    target, containment_err = _resolve_target_path(file_path, workspace=workspace)
+    if containment_err is not None or target is None:
+        return {
+            "status": "error",
+            "reason": "path_outside_workspace",
+            "detail": containment_err,
+            "file": Path(file_path).as_posix(),
+            "matches": 0,
+        }
+
     if not target.exists():
         return {
             "status": "error",
@@ -108,7 +135,6 @@ def apply_patch(
                 "matches": 1,
             }
 
-    # Atomic write in target's parent directory
     fd, tmp_name = tempfile.mkstemp(
         prefix=".gemma4_patch_",
         suffix=".tmp",
@@ -138,6 +164,7 @@ def apply_patch_spec(
     *,
     default_backtick_token: Optional[str] = None,
     default_check_syntax: bool = False,
+    workspace: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Applies a single JSON patch spec or a list of patch specs."""
     specs = spec if isinstance(spec, list) else [spec]
@@ -153,11 +180,13 @@ def apply_patch_spec(
         old_arg = item.get("old")
         new_arg = item.get("new")
         if not file_arg or old_arg is None or new_arg is None:
-            results.append({
-                "status": "error",
-                "reason": "missing_required_fields",
-                "required": ["file", "old", "new"],
-            })
+            results.append(
+                {
+                    "status": "error",
+                    "reason": "missing_required_fields",
+                    "required": ["file", "old", "new"],
+                }
+            )
             all_ok = False
             continue
 
@@ -169,6 +198,7 @@ def apply_patch_spec(
             str(new_arg),
             backtick_token=token,
             check_syntax=check_syntax,
+            workspace=workspace,
         )
         results.append(res)
         if res.get("status") != "ok":
@@ -192,6 +222,12 @@ def _load_json_payload(raw_or_path: str) -> Any:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="1-Strike Backtick-Safe Patcher for gemma4-dev."
+    )
+    parser.add_argument(
+        "--workspace",
+        type=str,
+        default=None,
+        help="Optional workspace root; rejects target files outside this directory.",
     )
     parser.add_argument(
         "--stdin",
@@ -220,7 +256,7 @@ def main() -> None:
     parser.add_argument(
         "--check-syntax",
         action="store_true",
-        help="Validate Python syntax via compile() before writing .py files.",
+        help="Validate Python syntax via ast.parse() before writing .py files.",
     )
 
     args = parser.parse_args()
@@ -236,6 +272,7 @@ def main() -> None:
             payload,
             default_backtick_token=args.backtick_token,
             default_check_syntax=args.check_syntax,
+            workspace=args.workspace,
         )
     elif args.json_spec:
         try:
@@ -247,6 +284,7 @@ def main() -> None:
             payload,
             default_backtick_token=args.backtick_token,
             default_check_syntax=args.check_syntax,
+            workspace=args.workspace,
         )
     elif args.file:
         old_text = args.old
@@ -269,6 +307,7 @@ def main() -> None:
             new_text,
             backtick_token=args.backtick_token,
             check_syntax=args.check_syntax,
+            workspace=args.workspace,
         )
     else:
         parser.print_help()

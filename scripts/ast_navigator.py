@@ -223,7 +223,7 @@ def _search_with_rg(
         cmd.extend(["--glob", glob])
     for skip in sorted(SKIP_DIRS):
         cmd.extend(["--glob", f"!{skip}/**"])
-    cmd.extend([pattern, "."])
+    cmd.extend(["-e", pattern, "--", "."])
 
     try:
         proc = subprocess.run(

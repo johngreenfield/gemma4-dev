@@ -1,6 +1,6 @@
 # Competition Mechanisms, Ablation Findings & Local Model Tuning
 
-This reference documents the empirical rationale behind the five mechanisms bundled in `gemma4-dev` v2.0.0, distilled from 13 controlled iterations (`v1.0`–`v1.22`) on the Kaggle **Gemma 4 Developer Agent** SWE benchmark using `google/gemma-4-31b-it-qat-w4a16-ct`.
+This reference documents the empirical rationale behind the five mechanisms bundled in `gemma4-dev` v2.0.1, distilled from 13 controlled iterations (`v1.0`–`v1.22`) on the Kaggle **Gemma 4 Developer Agent** SWE benchmark using `google/gemma-4-31b-it-qat-w4a16-ct`.
 
 ---
 
@@ -16,15 +16,15 @@ This reference documents the empirical rationale behind the five mechanisms bund
 
 ### 1.3 1-Strike Backtick-Safe Python Fallback Patcher
 - **Finding (`v1.20`–`v1.22`)**: Quantized Gemma 4 tool-call parsers (notably vLLM `tool_call_parser="gemma4"`) exhibited a **25.6% failure rate** on structured `edit_file` calls whenever arguments contained markdown backticks (`` ` ``), corrupting parameter delimiters and returning `"mandatory input parameters are not present"`. Shell command execution had a **0.0%** parser failure rate.
-- **v2.0.0 Implementation (`scripts/safe_patcher.py`)**: Accepts a single-turn `--stdin` JSON heredoc (or `--json` / `--old-file` / `--new-file`), supports placeholder backtick expansion (`[[BACKTICK]]` → `chr(96)`), enforces exact single-match replacement, validates Python syntax via `compile()` before writing, and writes atomically with LF line endings.
+- **v2.0.1 Implementation (`scripts/safe_patcher.py`)**: Accepts a single-turn `--stdin` JSON heredoc (or `--json` / `--old-file` / `--new-file`), supports placeholder backtick expansion (`[[BACKTICK]]` → `chr(96)`), enforces exact single-match replacement and optional `--workspace` containment, validates Python syntax via `ast.parse()` before writing, and writes atomically with LF line endings.
 
 ### 1.4 Compaction-Immune Session-Scoped State Anchor
 - **Finding (`v1.8` vs. `v1.20`)**: Emitting visible `[JOURNAL]` text prefixes caused the model to end turns without tool calls (triggering continuation nudges and accelerating context compaction). Externalizing a compact breadcrumb outside the workspace survived sliding-window compaction with zero extra turns and zero `git diff` pollution.
-- **v2.0.0 Implementation (`scripts/state_anchor.py`)**: Replaces the competition's hardcoded `/tmp/anchor.txt` with a workspace- and session-scoped temp file in `tempfile.gettempdir()/gemma4-dev-anchors/<sha256[:16]>.anchor.txt` (optionally keyed by `GEMMA4_DEV_SESSION_ID`) so concurrent OpenClaw sessions never collide.
+- **v2.0.1 Implementation (`scripts/state_anchor.py`)**: Replaces the competition's hardcoded `/tmp/anchor.txt` with a workspace- and session-scoped temp file in `tempfile.gettempdir()/gemma4-dev-anchors/<sha256[:16]>.anchor.txt`, requiring an explicit `--session <id>` (initialized via `init`) with zero environment-variable reads so concurrent OpenClaw sessions never collide.
 
 ### 1.5 Dual-Stage Test Verification & Fail-Closed Thought Isolation
 - **Finding (`v1.5` vs. `v1.9` vs. `v1.20`)**: Running broad full-file test suites immediately in partially provisioned containers triggered pre-existing `ModuleNotFoundError` failures for optional test wheels, causing the agent to revert valid patches. Running a targeted failure reproducer first (Stage 1) and broader regression checks second (Stage 2)—with compact traceback compression—prevents false-negative reverts and stdout truncation.
-- **v2.0.0 Implementation (`scripts/test_verifier.py`, `scripts/stream_parser.py`)**: Auto-detects `pytest`, `unittest`, `phpunit`/`composer test`, `npm test`, `cargo test`, and `go test`, supports `--cmd` overrides and `--ignore-missing-wheels`, compresses verbose logs to <40 lines, and isolates `<thought>` streams fail-closed.
+- **v2.0.1 Implementation (`scripts/test_verifier.py`, `scripts/stream_parser.py`)**: Auto-detects `pytest`, `unittest`, `phpunit`/`composer test`, `npm test`, `cargo test`, and `go test`, executes strictly with `shell=False` and an allowlisted runner validator, flags `dependency_error: true` on missing test modules without masking failures, compresses verbose logs to <40 lines, and isolates `<thought>` streams fail-closed.
 
 ---
 

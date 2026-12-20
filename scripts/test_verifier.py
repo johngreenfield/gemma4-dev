@@ -2,11 +2,11 @@
 Dual-Stage Test Verifier & Diff Guardrail Module for Gemma 4 Developer Skill (gemma4-dev).
 
 Capabilities:
-  1. Dual-Stage Test Execution:
+  1. Dual-Stage Test Execution (strictly shell=False with runner allowlist):
      - Stage 1: Targeted failure reproduction / focused test run first.
      - Stage 2: Broader regression suite second (only if Stage 1 passes).
-     - Auto-detects pytest, unittest, npm test, phpunit / composer test, cargo test,
-       and go test, with full --cmd / --stage1-cmd / --stage2-cmd override flags.
+     - Auto-detects pytest, unittest, phpunit / composer test, npm test, cargo test,
+       and go test, with allowlisted --cmd / --stage1-cmd / --stage2-cmd overrides.
   2. Compact Traceback Compression:
      - Compresses verbose pytest/test logs into <40-line surgical failure digests.
   3. Clean Diff Guardrail:
@@ -17,6 +17,7 @@ Uses strictly the Python standard library and reads zero environment variables.
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -38,6 +39,94 @@ PROTECTED_PATTERNS: List[Pattern[str]] = [
 MISSING_WHEEL_RE = re.compile(
     r"(?:ModuleNotFoundError|ImportError): No module named ['\"]([^'\"]+)['\"]"
 )
+
+ALLOWED_TEST_RUNNERS: Set[str] = {
+    "pytest",
+    "python",
+    "python3",
+    "py",
+    "phpunit",
+    "composer",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "vitest",
+    "jest",
+    "cargo",
+    "go",
+}
+
+FORBIDDEN_SHELL_TOKENS: tuple[str, ...] = (";", "&&", "||", "|", "`", "$(")
+
+
+def _normalize_exe_name(executable: str) -> str:
+    name = Path(executable).name.lower()
+    for ext in (".exe", ".cmd", ".bat", ".ps1"):
+        if name.endswith(ext):
+            name = name[: -len(ext)]
+            break
+    if re.fullmatch(r"python3(?:\.\d+)?", name):
+        return "python3"
+    return name
+
+
+def parse_and_validate_command(
+    cmd: Union[str, List[str]],
+    workspace: Path,
+) -> List[str]:
+    """
+    Parses a command into an argv list (without invoking a shell) and enforces:
+      - Non-empty argv
+      - Zero shell control tokens (;, &&, ||, |, `, $()
+      - Executable basename in ALLOWED_TEST_RUNNERS (and if a path is given,
+        either sys.executable or a path contained inside workspace)
+    """
+    if isinstance(cmd, str):
+        for bad in FORBIDDEN_SHELL_TOKENS:
+            if bad in cmd:
+                raise ValueError(f"Rejected forbidden shell control token '{bad}' in command.")
+        argv = shlex.split(cmd, posix=(os.name != "nt"))
+        # Strip surrounding quotes left by non-POSIX Windows shlex splitting
+        if os.name == "nt":
+            cleaned: List[str] = []
+            for tok in argv:
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                    cleaned.append(tok[1:-1])
+                else:
+                    cleaned.append(tok)
+            argv = cleaned
+    else:
+        argv = list(cmd)
+
+    if not argv or not argv[0].strip():
+        raise ValueError("Empty test command is not allowed.")
+
+    for tok in argv:
+        for bad in FORBIDDEN_SHELL_TOKENS:
+            if bad in tok:
+                raise ValueError(f"Rejected forbidden shell control token '{bad}' in argument.")
+
+    exe = argv[0]
+    base_name = _normalize_exe_name(exe)
+    if base_name not in ALLOWED_TEST_RUNNERS:
+        raise ValueError(
+            f"Executable '{exe}' (normalized: '{base_name}') is not in the allowed test runner list."
+        )
+
+    has_path_sep = ("/" in exe) or ("\\" in exe)
+    if has_path_sep:
+        exe_path = Path(exe)
+        ws_root = workspace.resolve()
+        resolved_exe = (ws_root / exe_path).resolve() if not exe_path.is_absolute() else exe_path.resolve()
+        sys_exe = Path(sys.executable).resolve() if sys.executable else None
+        is_sys_python = sys_exe is not None and resolved_exe == sys_exe
+        if not is_sys_python and not resolved_exe.is_relative_to(ws_root):
+            raise ValueError(
+                f"Executable path '{exe}' must be a bare allowlisted runner or contained within workspace."
+            )
+
+    return argv
 
 
 def is_protected_file(path_str: str) -> bool:
@@ -204,16 +293,15 @@ def detect_test_runner(workspace: Union[str, Path]) -> Dict[str, Any]:
     """
     Auto-detects the project test runner in workspace:
       - pytest (pyproject.toml / pytest.ini / conftest.py / tests/)
-      - unittest (Python project fallback)
       - phpunit / composer test (phpunit.xml / phpunit.xml.dist / composer.json)
       - npm test (package.json with scripts.test)
       - cargo test (Cargo.toml)
       - go test (go.mod)
+      - unittest (Python project fallback)
     """
     ws = Path(workspace).resolve()
     py_exe = sys.executable or "python3"
 
-    # 1. Python pytest
     pyproject = ws / "pyproject.toml"
     has_pytest_marker = (
         (ws / "pytest.ini").exists()
@@ -238,7 +326,6 @@ def detect_test_runner(workspace: Union[str, Path]) -> Dict[str, Any]:
             "stage2_cmd": [py_exe, "-m", "pytest", "--tb=short", "-q", "--no-header"],
         }
 
-    # 2. PHP (phpunit / composer test)
     phpunit_xml = (ws / "phpunit.xml").exists() or (ws / "phpunit.xml.dist").exists()
     vendor_phpunit = ws / "vendor" / "bin" / "phpunit"
     composer_json = ws / "composer.json"
@@ -269,7 +356,6 @@ def detect_test_runner(workspace: Union[str, Path]) -> Dict[str, Any]:
             "stage2_cmd": ["composer", "test"],
         }
 
-    # 3. Node / npm test
     package_json = ws / "package.json"
     if package_json.exists():
         try:
@@ -283,7 +369,6 @@ def detect_test_runner(workspace: Union[str, Path]) -> Dict[str, Any]:
         except (OSError, json.JSONDecodeError):
             pass
 
-    # 4. Rust / cargo test
     if (ws / "Cargo.toml").exists():
         return {
             "runner": "cargo",
@@ -291,7 +376,6 @@ def detect_test_runner(workspace: Union[str, Path]) -> Dict[str, Any]:
             "stage2_cmd": ["cargo", "test"],
         }
 
-    # 5. Go / go test
     if (ws / "go.mod").exists():
         return {
             "runner": "go",
@@ -299,7 +383,6 @@ def detect_test_runner(workspace: Union[str, Path]) -> Dict[str, Any]:
             "stage2_cmd": ["go", "test", "./..."],
         }
 
-    # 6. Python unittest fallback
     if any(ws.glob("*.py")) or (ws / "tests").is_dir():
         return {
             "runner": "unittest",
@@ -329,12 +412,7 @@ def _build_stage1_cmd(
             base.append(target)
         if filter_expr:
             base.extend(["-k", filter_expr])
-    elif runner == "phpunit":
-        if filter_expr:
-            base.extend(["--filter", filter_expr])
-        if target:
-            base.append(target)
-    elif runner == "composer":
+    elif runner in ("phpunit", "composer"):
         if filter_expr:
             base.extend(["--filter", filter_expr])
         if target:
@@ -366,26 +444,36 @@ def _execute_stage(
     workspace: Path,
     timeout: int,
     max_lines: int,
-    ignore_missing_wheels: bool = False,
 ) -> Dict[str, Any]:
-    use_shell = isinstance(cmd, str)
-    cmd_display = cmd if isinstance(cmd, str) else " ".join(shlex.quote(c) for c in cmd)
+    try:
+        argv = parse_and_validate_command(cmd, workspace)
+    except ValueError as exc:
+        return {
+            "command": cmd if isinstance(cmd, str) else " ".join(cmd),
+            "returncode": 2,
+            "passed": False,
+            "dependency_error": False,
+            "missing_modules": [],
+            "output": f"Command rejected: {exc}",
+        }
 
-    if not use_shell and isinstance(cmd, list) and cmd:
-        if not Path(cmd[0]).exists() and shutil.which(cmd[0]) is None:
-            return {
-                "command": cmd_display,
-                "returncode": 127,
-                "passed": False,
-                "missing_wheels": [],
-                "output": f"Command not found: {cmd[0]}",
-            }
+    cmd_display = " ".join(shlex.quote(c) for c in argv)
+
+    if not Path(argv[0]).exists() and shutil.which(argv[0]) is None:
+        return {
+            "command": cmd_display,
+            "returncode": 127,
+            "passed": False,
+            "dependency_error": False,
+            "missing_modules": [],
+            "output": f"Command not found: {argv[0]}",
+        }
 
     try:
         proc = subprocess.run(
-            cmd,
+            argv,
             cwd=str(workspace),
-            shell=use_shell,
+            shell=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -393,15 +481,14 @@ def _execute_stage(
             timeout=timeout,
         )
         combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        missing_wheels = sorted(set(MISSING_WHEEL_RE.findall(combined)))
+        missing_modules = sorted(set(MISSING_WHEEL_RE.findall(combined)))
         passed = proc.returncode == 0
-        if not passed and ignore_missing_wheels and missing_wheels:
-            passed = True
         return {
             "command": cmd_display,
             "returncode": proc.returncode,
             "passed": passed,
-            "missing_wheels": missing_wheels,
+            "dependency_error": (not passed) and bool(missing_modules),
+            "missing_modules": missing_modules,
             "output": compress_pytest_output(combined, max_lines=max_lines),
         }
     except subprocess.TimeoutExpired as exc:
@@ -409,7 +496,8 @@ def _execute_stage(
             "command": cmd_display,
             "returncode": 124,
             "passed": False,
-            "missing_wheels": [],
+            "dependency_error": False,
+            "missing_modules": [],
             "output": f"Timed out after {timeout}s: {exc}",
         }
 
@@ -425,10 +513,9 @@ def run_dual_stage_verification(
     run_stage2: bool = True,
     timeout: int = 120,
     max_lines: int = 40,
-    ignore_missing_wheels: bool = False,
 ) -> Dict[str, Any]:
     """
-    Runs Dual-Stage Verification:
+    Runs Dual-Stage Verification (strictly shell=False):
       - Stage 1: Targeted reproduction / focused test.
       - Stage 2: Broader regression suite (runs only if Stage 1 passes and run_stage2=True).
     """
@@ -450,7 +537,8 @@ def run_dual_stage_verification(
                 "command": "",
                 "returncode": 2,
                 "passed": False,
-                "missing_wheels": [],
+                "dependency_error": False,
+                "missing_modules": [],
                 "output": "No test runner detected; pass --cmd to override.",
             },
             "stage2": None,
@@ -462,7 +550,6 @@ def run_dual_stage_verification(
         ws,
         timeout=timeout,
         max_lines=max_lines,
-        ignore_missing_wheels=ignore_missing_wheels,
     )
 
     stage2_result: Optional[Dict[str, Any]] = None
@@ -474,7 +561,6 @@ def run_dual_stage_verification(
                 ws,
                 timeout=timeout,
                 max_lines=max_lines,
-                ignore_missing_wheels=ignore_missing_wheels,
             )
 
     overall_passed = stage1_result["passed"] and (stage2_result is None or stage2_result["passed"])
@@ -493,19 +579,14 @@ def main() -> None:
     parser.add_argument("--workspace", type=str, default=None, help="Workspace directory (default: cwd).")
     parser.add_argument("--target", type=str, default=None, help="Targeted test file/module for Stage 1.")
     parser.add_argument("-k", "--filter", dest="filter_expr", type=str, default=None, help="Test filter expression for Stage 1.")
-    parser.add_argument("--cmd", type=str, default=None, help="Override verification command (runs single stage).")
-    parser.add_argument("--stage1-cmd", type=str, default=None, help="Explicit Stage 1 shell command.")
-    parser.add_argument("--stage2-cmd", type=str, default=None, help="Explicit Stage 2 shell command.")
+    parser.add_argument("--cmd", type=str, default=None, help="Override verification command (allowlisted runner, shell=False).")
+    parser.add_argument("--stage1-cmd", type=str, default=None, help="Explicit Stage 1 test command (allowlisted runner, shell=False).")
+    parser.add_argument("--stage2-cmd", type=str, default=None, help="Explicit Stage 2 test command (allowlisted runner, shell=False).")
     parser.add_argument("--stage1-only", action="store_true", help="Run only Stage 1 targeted verification.")
     parser.add_argument("--timeout", type=int, default=120, help="Per-stage timeout in seconds.")
     parser.add_argument("--max-lines", type=int, default=40, help="Max lines for compressed failure output.")
-    parser.add_argument(
-        "--ignore-missing-wheels",
-        action="store_true",
-        help="Treat missing optional test dependency ModuleNotFoundError as non-fatal.",
-    )
     parser.add_argument("--detect", action="store_true", help="Print auto-detected test runner and exit.")
-    parser.add_argument("--diff", type=str, help="Path to unified diff file or diff text.")
+    parser.add_argument("--diff", type=str, help="Path to unified diff file, '-' for stdin, or diff text.")
     parser.add_argument("--pytest-log", type=str, help="Path to raw pytest log file to compress.")
     parser.add_argument("--json", action="store_true", help="Output structured JSON.")
 
@@ -547,7 +628,6 @@ def main() -> None:
         run_stage2=not args.stage1_only,
         timeout=args.timeout,
         max_lines=args.max_lines,
-        ignore_missing_wheels=args.ignore_missing_wheels,
     )
 
     if args.json:
