@@ -1,5 +1,5 @@
 """
-Unit tests for scripts/state_anchor.py (Explicit Session-Scoped Compaction State Anchor).
+Unit tests for scripts/state_anchor.py (Workspace-Scoped Compaction State Anchor).
 """
 
 from pathlib import Path
@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -50,7 +51,7 @@ class TestStateAnchor(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("--session", proc.stderr)
 
-    def test_concurrent_sessions_and_workspaces_are_isolated(self):
+    def test_workspace_scoped_isolation_and_no_tmp_paths(self):
         with tempfile.TemporaryDirectory() as ws1, tempfile.TemporaryDirectory() as ws2:
             p_ws1_s1 = get_anchor_path(workspace=ws1, session_id="session-alpha")
             p_ws1_s2 = get_anchor_path(workspace=ws1, session_id="session-beta")
@@ -58,34 +59,62 @@ class TestStateAnchor(unittest.TestCase):
 
             self.assertNotEqual(p_ws1_s1, p_ws1_s2)
             self.assertNotEqual(p_ws1_s1, p_ws2_s1)
-            self.assertNotEqual(p_ws1_s2, p_ws2_s1)
 
-            tmp_root = Path(tempfile.gettempdir()).resolve()
-            self.assertTrue(p_ws1_s1.resolve().is_relative_to(tmp_root / ANCHOR_DIR_NAME))
-            self.assertNotEqual(p_ws1_s1.as_posix(), "/tmp/anchor.txt")
-            self.assertFalse(p_ws1_s1.resolve().is_relative_to(Path(ws1).resolve()))
+            self.assertEqual(p_ws1_s1, Path(ws1).resolve() / ANCHOR_DIR_NAME / "session-alpha.anchor.txt")
+            self.assertTrue(p_ws1_s1.resolve().is_relative_to(Path(ws1).resolve()))
 
-    def test_lifecycle_and_cross_session_isolation(self):
+    def test_symlink_rejection_for_anchor_dir_and_file(self):
         with tempfile.TemporaryDirectory() as ws:
+            orig_is_symlink = Path.is_symlink
+
+            def fake_dir_symlink(self_path: Path) -> bool:
+                if self_path.name == ANCHOR_DIR_NAME:
+                    return True
+                return orig_is_symlink(self_path)
+
+            with mock.patch.object(Path, "is_symlink", fake_dir_symlink):
+                with self.assertRaises(ValueError):
+                    write_anchor("data", workspace=ws, session_id="sess1")
+
+            def fake_file_symlink(self_path: Path) -> bool:
+                if self_path.name.endswith(".anchor.txt"):
+                    return True
+                return orig_is_symlink(self_path)
+
+            with mock.patch.object(Path, "is_symlink", fake_file_symlink):
+                with self.assertRaises(ValueError):
+                    write_anchor("data", workspace=ws, session_id="sess1")
+
+    def test_lifecycle_cross_session_isolation_and_dir_cleanup(self):
+        with tempfile.TemporaryDirectory() as ws:
+            ws_path = Path(ws).resolve()
+            anchor_dir = ws_path / ANCHOR_DIR_NAME
             sid_a = init_session_id()
             sid_b = init_session_id()
-            path = write_anchor("TARGET: app/main.py:10", workspace=ws, session_id=sid_a)
-            try:
-                self.assertTrue(path.exists())
-                self.assertEqual(read_anchor(workspace=ws, session_id=sid_a), "TARGET: app/main.py:10\n")
 
-                append_anchor("PATCHED: app/main.py", workspace=ws, session_id=sid_a)
-                self.assertEqual(
-                    read_anchor(workspace=ws, session_id=sid_a),
-                    "TARGET: app/main.py:10\nPATCHED: app/main.py\n",
-                )
+            path_a = write_anchor("TARGET: app/main.py:10", workspace=ws, session_id=sid_a)
+            self.assertTrue(path_a.exists())
+            self.assertTrue(anchor_dir.exists())
+            self.assertEqual(read_anchor(workspace=ws, session_id=sid_a), "TARGET: app/main.py:10\n")
 
-                self.assertEqual(read_anchor(workspace=ws, session_id=sid_b), "")
-                self.assertEqual(list(Path(ws).iterdir()), [])
-            finally:
-                self.assertTrue(clear_anchor(workspace=ws, session_id=sid_a))
-                self.assertEqual(read_anchor(workspace=ws, session_id=sid_a), "")
-                self.assertFalse(clear_anchor(workspace=ws, session_id=sid_a))
+            append_anchor("PATCHED: app/main.py", workspace=ws, session_id=sid_a)
+            self.assertEqual(
+                read_anchor(workspace=ws, session_id=sid_a),
+                "TARGET: app/main.py:10\nPATCHED: app/main.py\n",
+            )
+
+            # Second session sees empty state, and writing keeps dir alive after clearing sid_a
+            self.assertEqual(read_anchor(workspace=ws, session_id=sid_b), "")
+            write_anchor("OTHER SESSION", workspace=ws, session_id=sid_b)
+
+            self.assertTrue(clear_anchor(workspace=ws, session_id=sid_a))
+            self.assertEqual(read_anchor(workspace=ws, session_id=sid_a), "")
+            self.assertTrue(anchor_dir.exists())
+
+            # Clearing the last anchor removes .gemma4-anchors/ cleanly
+            self.assertTrue(clear_anchor(workspace=ws, session_id=sid_b))
+            self.assertFalse(anchor_dir.exists())
+            self.assertFalse(clear_anchor(workspace=ws, session_id=sid_b))
 
     def test_cli_init_write_read_clear(self):
         with tempfile.TemporaryDirectory() as ws:
@@ -108,6 +137,7 @@ class TestStateAnchor(unittest.TestCase):
 
             c = subprocess.run(base + ["clear"], capture_output=True, text=True, check=True)
             self.assertIn("CLEARED", c.stdout)
+            self.assertFalse((Path(ws) / ANCHOR_DIR_NAME).exists())
 
 
 if __name__ == "__main__":

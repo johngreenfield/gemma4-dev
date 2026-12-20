@@ -1,13 +1,12 @@
 """
-Unit tests for scripts/ast_navigator.py (Hybrid Ripgrep + AST Localization).
-Decoupled from archive/competition/fixtures/ using inline graphs and tmp_path workspaces.
+Unit tests for scripts/ast_navigator.py (Pure-Python AST & Symbol Localization).
+Decoupled from archive/competition/fixtures/ using inline graphs and temporary workspaces.
 """
 
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -170,11 +169,12 @@ class TestAstNavigator(unittest.TestCase):
         self.assertIn("Callees (Outgoing)", briefing)
         self.assertLess(len(briefing.splitlines()), 120)
 
-    def test_live_workspace_outline_and_hybrid_localization(self):
+    def test_live_workspace_outline_and_pure_python_localization(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             (ws / "pkg").mkdir()
             (ws / "tests").mkdir()
+            (ws / ".gemma4-anchors").mkdir()
 
             mod_file = ws / "pkg" / "headers.py"
             mod_file.write_text(
@@ -192,61 +192,42 @@ class TestAstNavigator(unittest.TestCase):
                 "    assert HeaderParser().parse_sse_field('ok') == 'ok'\n",
                 encoding="utf-8",
             )
+            # Anchor directory and binary files must be skipped
+            (ws / ".gemma4-anchors" / "abc.anchor.txt").write_text("parse_sse_field\n", encoding="utf-8")
+            (ws / "pkg" / "binary.py").write_bytes(b"\x00\x01parse_sse_field\x00")
 
-            # 1. AST outline
             outline = outline_python_file(mod_file)
             qualnames = [e["qualname"] for e in outline]
             self.assertIn("HeaderParser", qualnames)
             self.assertIn("HeaderParser.parse_sse_field", qualnames)
 
-            # 2. Pure Python fallback search (prefer_rg=False)
-            search_py = search_workspace(ws, "parse_sse_field", prefer_rg=False)
+            search_py = search_workspace(ws, "parse_sse_field")
             self.assertEqual(search_py["backend"], "python")
             self.assertEqual(len(search_py["impl_hits"]), 1)
             self.assertEqual(search_py["impl_hits"][0]["file"], "pkg/headers.py")
             self.assertIn("tests/test_headers.py", search_py["test_files"])
 
-            # 3. End-to-end live localization
             loc = localize_workspace(
                 ws,
                 problem="Fix `parse_sse_field` in HeaderParser to reject carriage returns",
                 top_k=3,
-                prefer_rg=False,
             )
+            self.assertEqual(loc["backend"], "python")
             self.assertGreaterEqual(len(loc["resolved"]), 1)
             self.assertEqual(loc["resolved"][0]["file"], "pkg/headers.py")
             self.assertIn("tests/test_headers.py", loc["test_files"])
 
-    def test_rg_option_injection_prevented_for_leading_hyphen_queries(self):
-        """Leading-hyphen patterns like --pre=echo or -e must be passed via -e <pat> -- ."""
+    def test_leading_hyphen_patterns_treated_as_search_data(self):
+        """Pure-Python search treats leading-hyphen patterns like --pre=echo or -e strictly as data."""
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             (ws / "sample.py").write_text("FLAG = '--pre=echo'\nOPT = '-e'\n", encoding="utf-8")
 
-            captured_cmds = []
-
-            def fake_run(cmd, **kwargs):
-                captured_cmds.append(cmd)
-                res = mock.MagicMock()
-                res.returncode = 0
-                res.stdout = "sample.py:1:FLAG = '--pre=echo'\n"
-                return res
-
-            with mock.patch("scripts.ast_navigator.shutil.which", return_value="/usr/bin/rg"):
-                with mock.patch("scripts.ast_navigator.subprocess.run", side_effect=fake_run):
-                    for payload in ["--pre=echo", "-e"]:
-                        out = search_workspace(ws, payload, prefer_rg=True)
-                        self.assertEqual(out["backend"], "rg")
-
-            self.assertEqual(len(captured_cmds), 2)
-            for cmd, payload in zip(captured_cmds, ["--pre=echo", "-e"]):
-                self.assertEqual(cmd[-4:], ["-e", payload, "--", "."])
-
-            # Python fallback also treats leading-hyphen patterns strictly as search data
-            py_res = search_workspace(ws, "--pre=echo", literal=True, prefer_rg=False)
-            self.assertEqual(py_res["backend"], "python")
-            self.assertEqual(len(py_res["impl_hits"]), 1)
-            self.assertEqual(py_res["impl_hits"][0]["file"], "sample.py")
+            for payload in ["--pre=echo", "-e"]:
+                res = search_workspace(ws, payload, literal=True)
+                self.assertEqual(res["backend"], "python")
+                self.assertEqual(len(res["impl_hits"]), 1)
+                self.assertEqual(res["impl_hits"][0]["file"], "sample.py")
 
 
 if __name__ == "__main__":

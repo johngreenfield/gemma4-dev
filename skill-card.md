@@ -1,6 +1,6 @@
 ## Description:
 
-Gemma 4 coding toolkit: ripgrep/AST search, isolated session anchors, safe patching, dual-stage test verification, and <thought> stream parsing.
+Gemma 4 coding toolkit: pure-Python AST search, workspace session anchors, safe patching, test detection/compression, and <thought> stream parsing.
 
 This skill is ready for commercial/non-commercial use.
 
@@ -28,7 +28,7 @@ Mitigation: Keep thought output restricted to developer-only tools and use `scri
 
 Risk: Automated code patching or test execution modifies local files or executes repository test suites.
 
-Mitigation: `scripts/safe_patcher.py` enforces exact single-match replacement, optional workspace containment, and pre-write `ast.parse()` syntax checking, while `scripts/test_verifier.py` enforces `shell=False`, allowlisted test runners, and diff guardrails.
+Mitigation: All bundled Python scripts are strictly workspace-scoped with zero subprocess execution. `scripts/safe_patcher.py` enforces exact single-match replacement, optional `--workspace` containment, and pre-write `ast.parse()` syntax checking; `scripts/state_anchor.py` stores anchors inside `<workspace>/.gemma4-anchors/` with symlink protection; and `scripts/test_verifier.py` performs read-only command detection, output compression, and diff validation while delegating test execution to the host shell.
 
 ## Reference(s):
 
@@ -48,7 +48,7 @@ Mitigation: `scripts/safe_patcher.py` enforces exact single-match replacement, o
 
 ## Skill Version(s):
 
-2.0.1
+2.0.2
 
 ## Ethical Considerations:
 
