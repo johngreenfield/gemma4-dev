@@ -1,0 +1,68 @@
+{
+  "nodes": [
+    {
+      "id": "fastapi.routing:APIRoute",
+      "type": "class",
+      "file": "fastapi/routing.py",
+      "line": 45,
+      "text": "class APIRoute(routing.BaseRoute):"
+    },
+    {
+      "id": "fastapi.routing:APIRoute.get_route_handler",
+      "type": "function",
+      "file": "fastapi/routing.py",
+      "line": 120,
+      "text": "def get_route_handler(self) -> Callable:"
+    },
+    {
+      "id": "app.services:UserService",
+      "type": "class",
+      "file": "app/services.py",
+      "line": 15,
+      "text": "class UserService(BaseService):"
+    },
+    {
+      "id": "app.services:BaseService",
+      "type": "class",
+      "file": "app/services.py",
+      "line": 5,
+      "text": "class BaseService:"
+    },
+    {
+      "id": "app.services:UserService.get_user",
+      "type": "function",
+      "file": "app/services.py",
+      "line": 28,
+      "text": "def get_user(self, user_id: int) -> UserResponse:"
+    },
+    {
+      "id": "app.main:read_user",
+      "type": "function",
+      "file": "app/main.py",
+      "line": 34,
+      "text": "async def read_user(user_id: int, service: UserService = Depends()):"
+    }
+  ],
+  "edges": [
+    {
+      "source": "app.main:read_user",
+      "target": "app.services:UserService.get_user",
+      "type": "calls"
+    },
+    {
+      "source": "app.main:read_user",
+      "target": "fastapi.routing:APIRoute",
+      "type": "imports"
+    },
+    {
+      "source": "app.services:UserService",
+      "target": "app.services:BaseService",
+      "type": "inherits"
+    },
+    {
+      "source": "fastapi.routing:APIRoute.get_route_handler",
+      "target": "fastapi.routing:APIRoute",
+      "type": "calls"
+    }
+  ]
+}
