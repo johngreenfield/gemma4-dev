@@ -101,6 +101,27 @@ class TestSafePatcher(unittest.TestCase):
             self.assertEqual(out["status"], "ok")
             self.assertEqual(target.read_text(encoding="utf-8"), "VAL = '`new`'\n")
 
+    def test_workspace_containment_rejects_outside_paths(self):
+        with tempfile.TemporaryDirectory() as ws_dir, tempfile.TemporaryDirectory() as outside_dir:
+            outside_file = Path(outside_dir) / "secret.py"
+            outside_file.write_text("SECRET = 1\n", encoding="utf-8")
+
+            res = apply_patch(
+                outside_file,
+                "SECRET = 1",
+                "SECRET = 2",
+                workspace=ws_dir,
+            )
+            self.assertEqual(res["status"], "error")
+            self.assertEqual(res["reason"], "path_outside_workspace")
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "SECRET = 1\n")
+
+            inside_file = Path(ws_dir) / "ok.py"
+            inside_file.write_text("X = 1\n", encoding="utf-8")
+            res_ok = apply_patch("ok.py", "X = 1", "X = 2", workspace=ws_dir, check_syntax=True)
+            self.assertEqual(res_ok["status"], "ok")
+            self.assertEqual(inside_file.read_text(encoding="utf-8"), "X = 2\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,8 @@
 # Gemma 4 Developer Agent Skill (`gemma4-dev`)
 
-[![ClawHub](https://img.shields.io/badge/ClawHub-gemma4--dev%20v2.0.0-blue)](https://clawhub.ai/johngreenfield/skills/gemma4-dev)
+[![ClawHub](https://img.shields.io/badge/ClawHub-gemma4--dev%20v2.0.1-blue)](https://clawhub.ai/johngreenfield/skills/gemma4-dev)
 
-**`gemma4-dev` v2.0.0** is a lightweight, zero-dependency OpenClaw skill and CLI toolkit distilled from the Kaggle **Gemma 4 Developer Agent** competition (`v1.0`–`v1.22`). It equips local and hosted Gemma 4 coding agents (Ollama, `llama-server`, vLLM) with a proven **Locate → Anchor → Patch → Verify** workflow.
+**`gemma4-dev` v2.0.1** is a lightweight, zero-dependency OpenClaw skill and CLI toolkit distilled from the Kaggle **Gemma 4 Developer Agent** competition (`v1.0`–`v1.22`). It equips local and hosted Gemma 4 coding agents (Ollama, `llama-server`, vLLM) with a proven **Locate → Anchor → Patch → Verify** workflow and fail-closed `<thought>` stream parsing.
 
 ## Installation via ClawHub
 
@@ -12,14 +12,14 @@ clawhub install gemma4-dev
 
 ## Local OpenClaw Usage
 
-Once installed, OpenClaw automatically loads `SKILL.md` and exposes the zero-dependency Python CLI helpers in `scripts/`:
+Once installed, OpenClaw automatically loads `SKILL.md` and exposes the zero-dependency Python CLI helpers in `scripts/` (zero network calls, zero environment-variable reads):
 
 | Script | Purpose |
 | :--- | :--- |
 | `scripts/ast_navigator.py` | Hybrid Ripgrep (`rg`, optional with stdlib fallback) + Python `ast` symbol outlining and BM25/IDF workspace localization |
-| `scripts/state_anchor.py` | Session- and workspace-scoped compaction state anchor in the OS temp directory (replaces hardcoded `/tmp/anchor.txt`) |
-| `scripts/safe_patcher.py` | 1-strike backtick-safe exact patcher (`--stdin` JSON heredoc, `[[BACKTICK]]` → `chr(96)` expansion, pre-write `compile()` syntax check) |
-| `scripts/test_verifier.py` | Dual-stage test verifier (Stage 1 targeted repro → Stage 2 regression suite), auto-detecting `pytest`, `unittest`, `phpunit`/`composer`, `npm`, `cargo`, `go`, plus traceback compression and diff guardrails |
+| `scripts/state_anchor.py` | Session- and workspace-scoped compaction state anchor in the OS temp directory (`init` + explicit `--session <id>`) |
+| `scripts/safe_patcher.py` | 1-strike backtick-safe exact patcher (`--stdin` JSON heredoc, `[[BACKTICK]]` → `chr(96)` expansion, optional `--workspace` containment, pre-write `ast.parse()` syntax check) |
+| `scripts/test_verifier.py` | Dual-stage test verifier (`shell=False`, allowlisted test runners), auto-detecting `pytest`, `unittest`, `phpunit`/`composer`, `npm`, `cargo`, `go`, plus traceback compression and diff guardrails |
 | `scripts/stream_parser.py` | Fail-closed `<thought>...</thought>` streaming parser for Gemma 4 applications |
 
 ### Quick CLI Examples
@@ -28,11 +28,12 @@ Once installed, OpenClaw automatically loads `SKILL.md` and exposes the zero-dep
 # 1. Locate candidate symbols in a live repository
 python3 scripts/ast_navigator.py --workspace . --problem "ValidationError in parse_header"
 
-# 2. Save a compaction-immune breadcrumb outside the git working tree
-python3 scripts/state_anchor.py write "TARGET: src/parser.py:42 | FIX: reject CR/LF"
+# 2. Initialize a session ID and save a compaction-immune breadcrumb outside git
+python3 scripts/state_anchor.py init
+python3 scripts/state_anchor.py --session "<id>" write "TARGET: src/parser.py:42 | FIX: reject CR/LF"
 
 # 3. Apply a backtick-safe patch in one turn via stdin JSON heredoc
-python3 scripts/safe_patcher.py --stdin --check-syntax <<'EOF'
+python3 scripts/safe_patcher.py --workspace . --stdin --check-syntax <<'EOF'
 {"file": "src/parser.py", "old": "return val", "new": "return val.strip()"}
 EOF
 
@@ -40,12 +41,11 @@ EOF
 python3 scripts/test_verifier.py --workspace . --target tests/test_parser.py -k "test_header"
 ```
 
-## References & Examples
+## References & Archive
 
 - [`references/competition-tuning.md`](references/competition-tuning.md) — Competition ablation findings (`v1.0`–`v1.22`) and Ollama / `llama-server` / vLLM tuning notes.
 - [`references/hardware-sizing.md`](references/hardware-sizing.md) — Gemma 4 model portfolio, VRAM footprints, and KV cache sizing.
-- [`references/multimodal.md`](references/multimodal.md) — Native audio and vision turn formatting.
-- [`examples/`](examples/) — Standalone v1 deployment references (Gradio Thinking Inspector, WebGPU/ONNX, Vertex AI), kept in GitHub and excluded from the ClawHub skill bundle.
+- [`examples/`](examples/) — Standalone v1 deployment references kept in GitHub and excluded from the ClawHub skill bundle.
 - [`archive/competition/`](archive/competition/) — Archived Kaggle ADK submission configs, packager, SWE-bench local eval harness, and Technical Paper draft (excluded from the ClawHub skill bundle).
 
 ## Running Tests

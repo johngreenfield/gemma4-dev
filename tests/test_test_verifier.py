@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -17,6 +18,7 @@ from scripts.test_verifier import (
     compress_pytest_output,
     detect_test_runner,
     is_protected_file,
+    parse_and_validate_command,
     run_dual_stage_verification,
     validate_clean_diff,
 )
@@ -95,6 +97,66 @@ class TestTestVerifier(unittest.TestCase):
                 detected = detect_test_runner(ws)
                 self.assertEqual(detected["runner"], expected_runner)
 
+    def test_command_allowlist_and_shell_operator_rejection(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            # Valid allowlisted runner
+            argv = parse_and_validate_command("pytest tests/test_a.py -k foo", ws)
+            self.assertEqual(argv, ["pytest", "tests/test_a.py", "-k", "foo"])
+
+            # Valid workspace-contained runner path
+            argv_local = parse_and_validate_command("vendor/bin/phpunit --filter bar", ws)
+            self.assertEqual(argv_local, ["vendor/bin/phpunit", "--filter", "bar"])
+
+            # Reject shell control operators and non-allowlisted commands
+            rejected_cmds = [
+                "",
+                "   ",
+                "bash -c 'echo pwned'",
+                "curl https://example.com",
+                "pytest tests/ && whoami",
+                "pytest tests/; id",
+                "pytest tests/ || true",
+                "pytest tests/ | cat",
+                "pytest `whoami`",
+                "pytest $(whoami)",
+                "/usr/bin/pytest tests/",
+            ]
+            for bad in rejected_cmds:
+                with self.assertRaises(ValueError, msg=f"Should have rejected: {bad}"):
+                    parse_and_validate_command(bad, ws)
+
+    def test_shell_false_enforced_on_subprocess_run(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            fake_proc = mock.MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.stdout = "1 passed in 0.01s\n"
+            fake_proc.stderr = ""
+
+            with mock.patch("scripts.test_verifier.shutil.which", return_value="/usr/bin/pytest"):
+                with mock.patch("scripts.test_verifier.subprocess.run", return_value=fake_proc) as mocked_run:
+                    report = run_dual_stage_verification(ws, cmd_override="pytest tests/test_ok.py -q")
+
+            self.assertTrue(report["overall_passed"])
+            mocked_run.assert_called_once()
+            args, kwargs = mocked_run.call_args
+            self.assertIsInstance(args[0], list)
+            self.assertFalse(kwargs.get("shell", True))
+
+    def test_module_not_found_never_produces_passing_result(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            report = run_dual_stage_verification(
+                ws,
+                cmd_override=f'"{sys.executable}" -c "import nonexistent_test_wheel_xyz"',
+            )
+            self.assertFalse(report["stage1"]["passed"])
+            self.assertFalse(report["overall_passed"])
+            self.assertNotEqual(report["stage1"]["returncode"], 0)
+            self.assertTrue(report["stage1"]["dependency_error"])
+            self.assertIn("nonexistent_test_wheel_xyz", report["stage1"]["missing_modules"])
+
     def test_dual_stage_verification_stage1_then_stage2_and_override(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
@@ -106,7 +168,6 @@ class TestTestVerifier(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Both Stage 1 and Stage 2 pass
             report = run_dual_stage_verification(ws, target="tests/test_math.py", filter_expr="test_add")
             self.assertEqual(report["runner"], "pytest")
             self.assertTrue(report["stage1"]["passed"])
@@ -114,17 +175,15 @@ class TestTestVerifier(unittest.TestCase):
             self.assertTrue(report["stage2"]["passed"])
             self.assertTrue(report["overall_passed"])
 
-            # Stage 1 failure skips Stage 2
             report_fail = run_dual_stage_verification(
                 ws,
-                stage1_cmd=f'"{sys.executable}" -c "import sys; print(\'boom\'); sys.exit(1)"',
+                stage1_cmd=f'"{sys.executable}" -c "raise SystemExit(1)"',
                 stage2_cmd=f'"{sys.executable}" -c "print(\'should_not_run\')"',
             )
             self.assertFalse(report_fail["stage1"]["passed"])
             self.assertIsNone(report_fail["stage2"])
             self.assertFalse(report_fail["overall_passed"])
 
-            # --cmd override runs single stage
             report_override = run_dual_stage_verification(
                 ws,
                 cmd_override=f'"{sys.executable}" -c "print(\'custom_ok\')"',

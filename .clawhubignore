@@ -2,6 +2,7 @@
 archive/
 tests/
 examples/
+references/multimodal.md
 data/
 results/
 submission.zip
