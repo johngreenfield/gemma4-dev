@@ -1,16 +1,14 @@
 """
-Hybrid Ripgrep + AST Symbol Navigator for Gemma 4 Developer Skill (gemma4-dev).
+Pure-Python AST & Symbol Navigator for Gemma 4 Developer Skill (gemma4-dev).
 
 Supports two localization modes using strictly the Python standard library
-(with optional ripgrep `rg` acceleration when installed):
-  1. Live Workspace Mode (--workspace / --outline): Batched `rg` (or stdlib
-     os.walk + re fallback) paired with Python `ast` symbol outlining and
+with zero subprocess execution and zero external dependencies:
+  1. Live Workspace Mode (--workspace / --query / --outline): Pure-Python
+     os.walk + re scanner paired with stdlib `ast` symbol outlining and
      BM25/IDF ranking across live repository files.
   2. Offline AST Multigraph Mode (--graph): Resolves candidate symbols against
      precomputed NetworkX AST graph JSON files using Hybrid Symbol + Source-Body
      BM25/IDF scoring and 1-hop call centrality.
-
-Reads zero environment variables and contains zero hardcoded workspace paths.
 """
 
 import argparse
@@ -21,8 +19,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -58,7 +54,10 @@ SKIP_DIRS: Set[str] = {
     "archive",
     "vendor",
     "target",
+    ".gemma4-anchors",
 }
+
+MAX_SCAN_FILE_BYTES = 1_048_576  # 1 MiB
 
 
 def _is_test_path(rel_path: str) -> bool:
@@ -69,6 +68,17 @@ def _is_test_path(rel_path: str) -> bool:
         or Path(norm).name.startswith("test_")
         or Path(norm).name.endswith("_test.py")
     )
+
+
+def _is_binary_or_too_large(fpath: Path) -> bool:
+    try:
+        if fpath.stat().st_size > MAX_SCAN_FILE_BYTES:
+            return True
+        with fpath.open("rb") as handle:
+            sample = handle.read(4096)
+        return b"\x00" in sample
+    except OSError:
+        return True
 
 
 def extract_candidate_symbols(problem_statement: str) -> List[str]:
@@ -97,7 +107,6 @@ def extract_candidate_symbols(problem_statement: str) -> List[str]:
             seen.add(cleaned)
             candidates.append(cleaned)
 
-    # 1. Backtick code spans: `...`
     for match in re.findall(r"`([^`\n]+)`", problem_statement):
         match_clean = match.strip()
         add_candidate(match_clean)
@@ -117,7 +126,6 @@ def extract_candidate_symbols(problem_statement: str) -> List[str]:
                     as_mod = as_mod[:-3]
                 add_candidate(as_mod)
 
-    # 2. File and module paths
     for match in re.findall(r"(?:[\w.-]+/)+[\w.-]+\.py", problem_statement):
         add_candidate(match)
         as_mod = match.replace("/", ".")[:-3]
@@ -129,44 +137,35 @@ def extract_candidate_symbols(problem_statement: str) -> List[str]:
                 part = part[:-3]
             add_candidate(part)
 
-    # 3. Decorator names (@app.get, @property, @validator)
     for match in re.findall(r"@([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)", problem_statement):
         add_candidate(f"@{match}")
         add_candidate(match)
         for part in match.split("."):
             add_candidate(part)
 
-    # 4. Exception / Error classes
     for match in re.findall(r"\b[A-Z][a-zA-Z0-9_]*(?:Error|Exception|Warning|Fault)\b", problem_statement):
         add_candidate(match)
 
-    # 5. Dotted module/class/func paths
     for match in re.findall(r"\b[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+\b", problem_statement):
         add_candidate(match)
         for part in match.split("."):
             add_candidate(part)
 
-    # 6. Function / method calls: func(...)
     for match in re.findall(r"\b([a-zA-Z_]\w{2,})\s*\(", problem_statement):
         add_candidate(match)
 
-    # 7. Keyword parameters / arguments: param=
     for match in re.findall(r"\b([a-zA-Z_]\w{2,})\s*=", problem_statement):
         add_candidate(match)
 
-    # 8. CamelCase class names
     for match in re.findall(r"\b[A-Z][a-zA-Z0-9]*(?:[A-Z][a-zA-Z0-9]*)+\b", problem_statement):
         add_candidate(match)
 
-    # 9. Snake_case identifiers with underscores
     for match in re.findall(r"\b_?[a-zA-Z0-9]+_[a-zA-Z0-9_]+\b", problem_statement):
         add_candidate(match)
 
-    # 10. Distinctive quoted string literals
     for match in re.findall(r"['\"]([a-zA-Z0-9_.-]{3,})['\"]", problem_statement):
         add_candidate(match)
 
-    # 11. Distinctive code words in first lines
     first_lines = "\n".join(problem_statement.splitlines()[:5])
     for match in re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]{3,}\b", first_lines):
         if match.lower() not in STOP_WORDS:
@@ -204,67 +203,6 @@ def outline_python_file(file_path: Union[str, Path]) -> List[Dict[str, Any]]:
     return entries
 
 
-def _search_with_rg(
-    workspace: Path,
-    pattern: str,
-    *,
-    literal: bool = False,
-    glob: Optional[str] = None,
-    max_hits: int = 40,
-) -> Optional[List[Dict[str, Any]]]:
-    rg_bin = shutil.which("rg")
-    if not rg_bin:
-        return None
-
-    cmd = [rg_bin, "-n", "--no-heading", "--color", "never"]
-    if literal:
-        cmd.append("-F")
-    if glob:
-        cmd.extend(["--glob", glob])
-    for skip in sorted(SKIP_DIRS):
-        cmd.extend(["--glob", f"!{skip}/**"])
-    cmd.extend(["-e", pattern, "--", "."])
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-
-    # rg exit codes: 0 = matches, 1 = no matches, 2 = error
-    if proc.returncode not in (0, 1):
-        return None
-
-    hits: List[Dict[str, Any]] = []
-    for raw_line in proc.stdout.splitlines():
-        parts = raw_line.split(":", 2)
-        if len(parts) < 3:
-            continue
-        rel_file = parts[0].replace("\\", "/").lstrip("./")
-        try:
-            lineno = int(parts[1])
-        except ValueError:
-            continue
-        hits.append(
-            {
-                "file": rel_file,
-                "line": lineno,
-                "text": parts[2].strip()[:200],
-                "is_test": _is_test_path(rel_file),
-            }
-        )
-        if len(hits) >= max_hits * 3:
-            break
-    return hits
-
-
 def _search_with_python(
     workspace: Path,
     pattern: str,
@@ -287,6 +225,8 @@ def _search_with_python(
             if glob_suffix and not fname.endswith(glob_suffix):
                 continue
             fpath = Path(root) / fname
+            if fpath.is_symlink() or _is_binary_or_too_large(fpath):
+                continue
             rel_file = fpath.relative_to(workspace).as_posix()
             try:
                 content = fpath.read_text(encoding="utf-8", errors="ignore")
@@ -315,32 +255,20 @@ def search_workspace(
     literal: bool = False,
     python_only: bool = True,
     max_hits: int = 35,
-    prefer_rg: bool = True,
 ) -> Dict[str, Any]:
     """
-    Searches a live workspace for pattern, preferring `rg` when available and
-    falling back seamlessly to stdlib os.walk + re when `rg` is absent.
+    Searches a live workspace using pure-Python os.walk + re (skipping common
+    vendor/build/anchor directories, binary files, and files >1 MiB).
     Separates implementation hits from test file matches.
     """
     ws = Path(workspace).resolve()
-    glob_arg = "*.py" if python_only else None
     suffix_arg = ".py" if python_only else None
-
-    backend = "python"
-    raw_hits: Optional[List[Dict[str, Any]]] = None
-    if prefer_rg:
-        raw_hits = _search_with_rg(ws, pattern, literal=literal, glob=glob_arg, max_hits=max_hits)
-        if raw_hits is not None:
-            backend = "rg"
-
-    if raw_hits is None:
-        raw_hits = _search_with_python(ws, pattern, literal=literal, glob_suffix=suffix_arg, max_hits=max_hits)
-        backend = "python"
+    raw_hits = _search_with_python(ws, pattern, literal=literal, glob_suffix=suffix_arg, max_hits=max_hits)
 
     impl_hits = [h for h in raw_hits if not h["is_test"]][:max_hits]
     test_files = sorted({h["file"] for h in raw_hits if h["is_test"]})[:max_hits]
     return {
-        "backend": backend,
+        "backend": "python",
         "pattern": pattern,
         "impl_hits": impl_hits,
         "test_files": test_files,
@@ -363,16 +291,18 @@ def build_workspace_ast_graph(
     if candidate_files:
         for rel in candidate_files:
             p = ws / rel
-            if p.exists() and p.is_file() and p.suffix == ".py":
+            if p.exists() and p.is_file() and not p.is_symlink() and p.suffix == ".py":
                 py_files.append(p)
     else:
         for root, dirs, files in os.walk(ws):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
             for fname in sorted(files):
                 if fname.endswith(".py"):
-                    py_files.append(Path(root) / fname)
-                    if len(py_files) >= max_files:
-                        break
+                    p = Path(root) / fname
+                    if not p.is_symlink() and not _is_binary_or_too_large(p):
+                        py_files.append(p)
+                        if len(py_files) >= max_files:
+                            break
             if len(py_files) >= max_files:
                 break
 
@@ -434,10 +364,9 @@ def localize_workspace(
     problem: str = "",
     symbols: Optional[List[str]] = None,
     top_k: int = 5,
-    prefer_rg: bool = True,
 ) -> Dict[str, Any]:
     """
-    End-to-end live workspace localization combining hybrid search (rg/python)
+    End-to-end live workspace localization combining pure-Python search
     with on-the-fly AST + source-body BM25/IDF ranking.
     """
     ws = Path(workspace).resolve()
@@ -457,10 +386,9 @@ def localize_workspace(
     if not dedup:
         return {"backend": "none", "symbols": [], "resolved": [], "test_files": []}
 
-    # Build a safe batched alternation pattern from top distinctive symbols
     top_terms = [re.escape(s) for s in dedup[:8] if len(s) >= 2]
     pattern = "|".join(top_terms)
-    search_res = search_workspace(ws, pattern, literal=False, python_only=True, max_hits=50, prefer_rg=prefer_rg)
+    search_res = search_workspace(ws, pattern, literal=False, python_only=True, max_hits=50)
 
     candidate_files = sorted({h["file"] for h in search_res["impl_hits"]})
     graph = build_workspace_ast_graph(ws, candidate_files=candidate_files or None)
@@ -721,7 +649,7 @@ def _safe_print(text: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Hybrid Ripgrep + AST Symbol Navigator for gemma4-dev."
+        description="Pure-Python AST & Symbol Navigator for gemma4-dev."
     )
     parser.add_argument("--workspace", type=str, default=None, help="Live workspace directory to search/localize.")
     parser.add_argument("--outline", type=str, default=None, help="Python file path to outline via stdlib AST.")
@@ -729,7 +657,7 @@ def main() -> None:
     parser.add_argument("--problem", type=str, default="", help="Problem statement text.")
     parser.add_argument("--symbol", type=str, default="", help="Candidate symbol(s) (comma-separated).")
     parser.add_argument("--query", type=str, default="", help="Direct search pattern for live workspace search.")
-    parser.add_argument("--literal", action="store_true", help="Treat --query as literal string (rg -F).")
+    parser.add_argument("--literal", action="store_true", help="Treat --query as literal string.")
     parser.add_argument("--all-files", action="store_true", help="Search all file types instead of only *.py.")
     parser.add_argument("--top-k", type=int, default=5, help="Max candidate nodes to return.")
     parser.add_argument("--json", action="store_true", help="Output raw JSON instead of Markdown.")

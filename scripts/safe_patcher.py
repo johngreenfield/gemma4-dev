@@ -13,8 +13,8 @@ import ast
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
-import tempfile
 from typing import Any, Dict, List, Optional, Union
 
 
@@ -135,12 +135,11 @@ def apply_patch(
                 "matches": 1,
             }
 
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".gemma4_patch_",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
+    tmp_path = target.parent / f".gemma4_patch_{secrets.token_hex(8)}.tmp"
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), open_flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n" if preserve_lf else "") as handle:
             handle.write(updated)

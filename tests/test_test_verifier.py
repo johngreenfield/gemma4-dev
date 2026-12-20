@@ -1,5 +1,5 @@
 """
-Unit tests for scripts/test_verifier.py (Dual-Stage Test Verifier & Diff Guardrail).
+Unit tests for scripts/test_verifier.py (Pure-Python Test Detector, Compressor & Diff Guardrail).
 """
 
 import json
@@ -8,18 +8,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.test_verifier import (
+    build_compression_report,
     compress_pytest_output,
     detect_test_runner,
     is_protected_file,
-    parse_and_validate_command,
-    run_dual_stage_verification,
     validate_clean_diff,
 )
 
@@ -81,129 +79,89 @@ class TestTestVerifier(unittest.TestCase):
 
     def test_detect_test_runner_all_ecosystems(self):
         cases = [
-            ("pytest", {"pytest.ini": "[pytest]\n"}),
-            ("phpunit", {"phpunit.xml": "<phpunit/>"}),
-            ("composer", {"composer.json": json.dumps({"scripts": {"test": "phpunit"}})}),
-            ("npm", {"package.json": json.dumps({"scripts": {"test": "vitest"}})}),
-            ("cargo", {"Cargo.toml": "[package]\nname = 'demo'\n"}),
-            ("go", {"go.mod": "module example.com/demo\n"}),
-            ("unittest", {"app.py": "x = 1\n"}),
+            ("pytest", {"pytest.ini": "[pytest]\n"}, "pytest --tb=short -q --no-header tests/test_a.py -k foo"),
+            ("phpunit", {"phpunit.xml": "<phpunit/>"}, "phpunit --filter foo tests/test_a.py"),
+            ("composer", {"composer.json": json.dumps({"scripts": {"test": "phpunit"}})}, "composer test -- --filter foo tests/test_a.py"),
+            ("npm", {"package.json": json.dumps({"scripts": {"test": "vitest"}})}, "npm test -- tests/test_a.py foo"),
+            ("cargo", {"Cargo.toml": "[package]\nname = 'demo'\n"}, "cargo test foo"),
+            ("go", {"go.mod": "module example.com/demo\n"}, "go test -run foo tests/test_a.py"),
+            ("unittest", {"app.py": "x = 1\n"}, "python3 -m unittest tests/test_a.py"),
         ]
-        for expected_runner, files in cases:
+        for expected_runner, files, expected_stage1 in cases:
             with tempfile.TemporaryDirectory() as tmpdir:
                 ws = Path(tmpdir)
                 for rel, content in files.items():
                     (ws / rel).write_text(content, encoding="utf-8")
-                detected = detect_test_runner(ws)
+                detected = detect_test_runner(ws, target="tests/test_a.py", filter_expr="foo")
                 self.assertEqual(detected["runner"], expected_runner)
+                self.assertEqual(detected["stage1_cmd"], expected_stage1)
+                self.assertIsInstance(detected["stage2_cmd"], str)
+                self.assertTrue(len(detected["stage2_cmd"]) > 0)
 
-    def test_command_allowlist_and_shell_operator_rejection(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir)
-            # Valid allowlisted runner
-            argv = parse_and_validate_command("pytest tests/test_a.py -k foo", ws)
-            self.assertEqual(argv, ["pytest", "tests/test_a.py", "-k", "foo"])
+    def test_build_compression_report_never_masks_nonzero_exit(self):
+        dep_log = "E   ModuleNotFoundError: No module named 'dirty_equals'\n"
+        rep_fail = build_compression_report(dep_log, exit_code=2)
+        self.assertFalse(rep_fail["passed"])
+        self.assertEqual(rep_fail["exit_code"], 2)
+        self.assertTrue(rep_fail["dependency_error"])
+        self.assertEqual(rep_fail["missing_modules"], ["dirty_equals"])
 
-            # Valid workspace-contained runner path
-            argv_local = parse_and_validate_command("vendor/bin/phpunit --filter bar", ws)
-            self.assertEqual(argv_local, ["vendor/bin/phpunit", "--filter", "bar"])
+        rep_ok = build_compression_report("5 passed in 0.12s\n", exit_code=0)
+        self.assertTrue(rep_ok["passed"])
+        self.assertFalse(rep_ok["dependency_error"])
 
-            # Reject shell control operators and non-allowlisted commands
-            rejected_cmds = [
-                "",
-                "   ",
-                "bash -c 'echo pwned'",
-                "curl https://example.com",
-                "pytest tests/ && whoami",
-                "pytest tests/; id",
-                "pytest tests/ || true",
-                "pytest tests/ | cat",
-                "pytest `whoami`",
-                "pytest $(whoami)",
-                "/usr/bin/pytest tests/",
-            ]
-            for bad in rejected_cmds:
-                with self.assertRaises(ValueError, msg=f"Should have rejected: {bad}"):
-                    parse_and_validate_command(bad, ws)
-
-    def test_shell_false_enforced_on_subprocess_run(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir)
-            fake_proc = mock.MagicMock()
-            fake_proc.returncode = 0
-            fake_proc.stdout = "1 passed in 0.01s\n"
-            fake_proc.stderr = ""
-
-            with mock.patch("scripts.test_verifier.shutil.which", return_value="/usr/bin/pytest"):
-                with mock.patch("scripts.test_verifier.subprocess.run", return_value=fake_proc) as mocked_run:
-                    report = run_dual_stage_verification(ws, cmd_override="pytest tests/test_ok.py -q")
-
-            self.assertTrue(report["overall_passed"])
-            mocked_run.assert_called_once()
-            args, kwargs = mocked_run.call_args
-            self.assertIsInstance(args[0], list)
-            self.assertFalse(kwargs.get("shell", True))
-
-    def test_module_not_found_never_produces_passing_result(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir)
-            report = run_dual_stage_verification(
-                ws,
-                cmd_override=f'"{sys.executable}" -c "import nonexistent_test_wheel_xyz"',
-            )
-            self.assertFalse(report["stage1"]["passed"])
-            self.assertFalse(report["overall_passed"])
-            self.assertNotEqual(report["stage1"]["returncode"], 0)
-            self.assertTrue(report["stage1"]["dependency_error"])
-            self.assertIn("nonexistent_test_wheel_xyz", report["stage1"]["missing_modules"])
-
-    def test_dual_stage_verification_stage1_then_stage2_and_override(self):
+    def test_cli_detect_compress_and_diff(self):
+        script = str(REPO_ROOT / "scripts" / "test_verifier.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             (ws / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-            (ws / "tests").mkdir()
-            (ws / "tests" / "test_math.py").write_text(
-                "def test_add():\n    assert 1 + 1 == 2\n\n"
-                "def test_sub():\n    assert 3 - 1 == 2\n",
-                encoding="utf-8",
+
+            # 1. --detect
+            det = subprocess.run(
+                [sys.executable, script, "--detect", "--workspace", str(ws), "--target", "tests/t.py", "-k", "ok"],
+                capture_output=True,
+                text=True,
+                check=True,
             )
+            det_json = json.loads(det.stdout)
+            self.assertEqual(det_json["runner"], "pytest")
+            self.assertIn("tests/t.py", det_json["stage1_cmd"])
+            self.assertIn("-k ok", det_json["stage1_cmd"])
 
-            report = run_dual_stage_verification(ws, target="tests/test_math.py", filter_expr="test_add")
-            self.assertEqual(report["runner"], "pytest")
-            self.assertTrue(report["stage1"]["passed"])
-            self.assertIsNotNone(report["stage2"])
-            self.assertTrue(report["stage2"]["passed"])
-            self.assertTrue(report["overall_passed"])
-
-            report_fail = run_dual_stage_verification(
-                ws,
-                stage1_cmd=f'"{sys.executable}" -c "raise SystemExit(1)"',
-                stage2_cmd=f'"{sys.executable}" -c "print(\'should_not_run\')"',
+            # 2. --compress with non-zero exit code preserves failure and flags dependency_error
+            comp_fail = subprocess.run(
+                [sys.executable, script, "--compress", "--exit-code", "2", "--json"],
+                input="ModuleNotFoundError: No module named 'inline_snapshot'\n",
+                capture_output=True,
+                text=True,
+                check=False,
             )
-            self.assertFalse(report_fail["stage1"]["passed"])
-            self.assertIsNone(report_fail["stage2"])
-            self.assertFalse(report_fail["overall_passed"])
+            self.assertEqual(comp_fail.returncode, 2)
+            comp_data = json.loads(comp_fail.stdout)
+            self.assertFalse(comp_data["passed"])
+            self.assertTrue(comp_data["dependency_error"])
 
-            report_override = run_dual_stage_verification(
-                ws,
-                cmd_override=f'"{sys.executable}" -c "print(\'custom_ok\')"',
+            # 3. --compress from --input file with exit code 0
+            log_file = ws / "run.log"
+            log_file.write_text("== 3 passed in 0.05s ==\n", encoding="utf-8")
+            comp_ok = subprocess.run(
+                [sys.executable, script, "--compress", "--exit-code", "0", "--input", str(log_file), "--json"],
+                capture_output=True,
+                text=True,
+                check=True,
             )
-            self.assertTrue(report_override["overall_passed"])
-            self.assertIsNone(report_override["stage2"])
-            self.assertIn("custom_ok", report_override["stage1"]["output"])
+            self.assertTrue(json.loads(comp_ok.stdout)["passed"])
 
-    def test_cli_diff_stdin(self):
-        diff = "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-a\n+b\n"
-        proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts" / "test_verifier.py"), "--diff", "-"],
-            input=diff,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertTrue(data["is_clean"])
+            # 4. --diff -
+            diff = "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-a\n+b\n"
+            diff_proc = subprocess.run(
+                [sys.executable, script, "--diff", "-"],
+                input=diff,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue(json.loads(diff_proc.stdout)["is_clean"])
 
 
 if __name__ == "__main__":
