@@ -1,6 +1,6 @@
 ## Description:
 
-Use when designing, configuring, or implementing applications targeting the Google Gemma 4 model family. Covers model architecture selection (31B/26B/12B/E4B/E2B), native Thinking Mode formatting, function calling schemas, multimodal audio/vision pipelines, and deployment reference patterns.
+Autonomous software engineering runbook and zero-dependency CLI toolkit for Google Gemma 4 (Locate -> Anchor -> Patch -> Verify). Combines hybrid Ripgrep/AST localization, session-scoped compaction anchors, 1-strike backtick-safe Python patching, dual-stage test verification, and fail-closed thought stream parsing.
 
 This skill is ready for commercial/non-commercial use.
 
@@ -14,7 +14,7 @@ MIT-0
 
 ## Use Case:
 
-Developers and engineers use this skill to select Gemma 4 model variants, structure thinking-mode and tool-calling prompts, integrate multimodal inputs, and adapt local, browser, or Vertex AI deployment examples.
+Developers and autonomous coding agents use this skill to localize defects, maintain compaction-immune session state, apply parser-resilient patches, and run dual-stage test verification on local or hosted Gemma 4 deployments (Ollama, llama-server, vLLM).
 
 ### Deployment Geography for Use:
 
@@ -24,36 +24,33 @@ Global
 
 Risk: Reasoning traces can expose internal prompts or sensitive data if shown to end users.
 
-Mitigation: Keep thought output restricted to developer-only tools and use the provided fail-closed stream parser before rendering user-facing responses.
+Mitigation: Keep thought output restricted to developer-only tools and use `scripts/stream_parser.py` (`GemmaThoughtStreamParser`) for fail-closed stream isolation.
 
-Risk: Cloud deployment examples may transmit prompts to Vertex AI and model examples may contact declared external model hosts.
+Risk: Automated code patching or test execution modifies local files or executes repository test suites.
 
-Mitigation: Use approved projects and regions, avoid sensitive data unless policy allows it, and review the declared egress endpoints before deployment.
-
-Risk: Adapting examples without pinned artifacts can weaken supply-chain controls.
-
-Mitigation: Keep immutable model and tokenizer revisions, keep trust_remote_code disabled where shown, and pin package versions when integrating the examples.
+Mitigation: `scripts/safe_patcher.py` enforces exact single-match replacement and optional pre-write syntax checking, while `scripts/test_verifier.py` supports diff guardrails and explicit `--cmd` overrides.
 
 ## Reference(s):
 
+- [Competition Mechanisms & Local Model Tuning](references/competition-tuning.md)
 - [Gemma 4 Hardware Sizing and VRAM Matrix](references/hardware-sizing.md)
 - [Gemma 4 Native Multimodal Integration](references/multimodal.md)
 - [ClawHub skill release page](https://clawhub.ai/johngreenfield/skills/gemma4-dev)
 
 ## Skill Output:
 
-**Output Type(s):** [text, markdown, code, shell commands, configuration, guidance]
+**Output Type(s):** [text, markdown, code, shell commands, json, guidance]
 
-**Output Format:** [Markdown guidance with code blocks, configuration notes, and reference snippets]
+**Output Format:** [Markdown runbook, structured JSON CLI diagnostics, and surgical code patches]
 
 **Output Parameters:** [1D]
 
-**Other Properties Related to Output:** [May include model sizing guidance, prompt formats, stream parser usage, and deployment snippets.]
+**Other Properties Related to Output:** [Includes hybrid AST/ripgrep localization, session-scoped anchor paths, patch status reports, and dual-stage test verification summaries.]
 
 ## Skill Version(s):
 
-2.0.0-dev (source: server release evidence and openclaw metadata)
+2.0.0
 
 ## Ethical Considerations:
 
-Users should evaluate whether this skill is appropriate for their environment, review any generated or modified files before relying on them, and apply their organization's safety, security, and compliance requirements before deployment.
+Users should review generated patches and test commands before applying them to production repositories and follow their organization's security and compliance policies.

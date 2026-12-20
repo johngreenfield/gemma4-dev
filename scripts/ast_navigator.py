@@ -1,10 +1,16 @@
 """
-AST Navigator for SWE-Gemma 4 AST Surgeon.
+Hybrid Ripgrep + AST Symbol Navigator for Gemma 4 Developer Skill (gemma4-dev).
 
-Navigates codebase AST multigraphs, resolves candidate symbols from bug reports
-using Hybrid Symbol + Source-Body BM25/TF-IDF scoring, inspects 1-hop caller/callee
-relationships, and formats surgical briefing reports for autonomous agent localization.
-Uses strictly the Python standard library.
+Supports two localization modes using strictly the Python standard library
+(with optional ripgrep `rg` acceleration when installed):
+  1. Live Workspace Mode (--workspace / --outline): Batched `rg` (or stdlib
+     os.walk + re fallback) paired with Python `ast` symbol outlining and
+     BM25/IDF ranking across live repository files.
+  2. Offline AST Multigraph Mode (--graph): Resolves candidate symbols against
+     precomputed NetworkX AST graph JSON files using Hybrid Symbol + Source-Body
+     BM25/IDF scoring and 1-hop call centrality.
+
+Reads zero environment variables and contains zero hardcoded workspace paths.
 """
 
 import argparse
@@ -12,10 +18,13 @@ import ast
 from collections import Counter, defaultdict
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 STOP_WORDS: Set[str] = {
     "a", "an", "the", "and", "or", "but", "if", "then", "else", "when", "at",
@@ -28,19 +37,45 @@ STOP_WORDS: Set[str] = {
     "should", "now", "issue", "bug", "error", "fail", "test", "tests",
     "code", "file", "line", "fix", "please", "help", "expected", "actual",
     "problem", "using", "work", "works", "fastapi", "python",
-    # Issue boilerplate words
     "pull", "request", "pr", "github", "com", "http", "https", "link",
     "discussion", "obvious", "typo", "fixes", "address", "closed",
     "author", "commit", "review", "merge", "description", "disclaimer",
     "created", "reported", "steps", "reproduce", "behavior", "solution",
 }
 
+SKIP_DIRS: Set[str] = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "node_modules",
+    "dist",
+    "build",
+    "archive",
+    "vendor",
+    "target",
+}
+
+
+def _is_test_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip().lstrip("/")
+    return (
+        norm.startswith("tests/")
+        or "/tests/" in norm
+        or Path(norm).name.startswith("test_")
+        or Path(norm).name.endswith("_test.py")
+    )
+
 
 def extract_candidate_symbols(problem_statement: str) -> List[str]:
     """
-    Extracts candidate symbols from problem statement:
-    1. Explicit file/module paths (e.g. fastapi/routing.py -> fastapi.routing, docs_src/...).
-    2. Code backtick spans (`...`), exception/error classes, function/method names, decorator names.
+    Extracts candidate symbols from a problem statement:
+    1. Explicit file/module paths (e.g. pkg/routing.py -> pkg.routing).
+    2. Code backtick spans (`...`), exception/error classes, function/method names, decorators.
     3. Distinctive code literals, parameter names, and error message substrings.
     """
     if not problem_statement:
@@ -66,16 +101,13 @@ def extract_candidate_symbols(problem_statement: str) -> List[str]:
     for match in re.findall(r"`([^`\n]+)`", problem_statement):
         match_clean = match.strip()
         add_candidate(match_clean)
-        # If assignment: e.g. convert_underscores=True or key="val"
         if "=" in match_clean:
             parts = match_clean.split("=", 1)
             add_candidate(parts[0].strip())
             add_candidate(parts[1].strip())
-        # If function call: e.g. APIRoute.get_route_handler() or app.vibe()
         clean_parens = re.sub(r"\([^)]*\)", "", match_clean).strip()
         if clean_parens and clean_parens != match_clean:
             add_candidate(clean_parens)
-        # Split on slashes or dots
         if "/" in match_clean or "." in match_clean:
             for sub in re.split(r"[/.]", match_clean):
                 add_candidate(sub)
@@ -85,7 +117,7 @@ def extract_candidate_symbols(problem_statement: str) -> List[str]:
                     as_mod = as_mod[:-3]
                 add_candidate(as_mod)
 
-    # 2. File and module paths (e.g. fastapi/routing.py, docs_src/tutorial001.py, src/requests/sessions.py)
+    # 2. File and module paths
     for match in re.findall(r"(?:[\w.-]+/)+[\w.-]+\.py", problem_statement):
         add_candidate(match)
         as_mod = match.replace("/", ".")[:-3]
@@ -97,18 +129,18 @@ def extract_candidate_symbols(problem_statement: str) -> List[str]:
                 part = part[:-3]
             add_candidate(part)
 
-    # 3. Decorator names (@app.vibe, @app.get, @property, @validator)
+    # 3. Decorator names (@app.get, @property, @validator)
     for match in re.findall(r"@([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)", problem_statement):
         add_candidate(f"@{match}")
         add_candidate(match)
         for part in match.split("."):
             add_candidate(part)
 
-    # 4. Exception / Error classes (e.g. JSONDecodeError, NetrcParseError, HTTPException)
+    # 4. Exception / Error classes
     for match in re.findall(r"\b[A-Z][a-zA-Z0-9_]*(?:Error|Exception|Warning|Fault)\b", problem_statement):
         add_candidate(match)
 
-    # 5. Dotted module/class/func paths: e.g. fastapi.routing.APIRoute or Session.send
+    # 5. Dotted module/class/func paths
     for match in re.findall(r"\b[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+\b", problem_statement):
         add_candidate(match)
         for part in match.split("."):
@@ -134,13 +166,312 @@ def extract_candidate_symbols(problem_statement: str) -> List[str]:
     for match in re.findall(r"['\"]([a-zA-Z0-9_.-]{3,})['\"]", problem_statement):
         add_candidate(match)
 
-    # 11. Distinctive code words (lowercase or mixed case words of length >= 4) in first lines
+    # 11. Distinctive code words in first lines
     first_lines = "\n".join(problem_statement.splitlines()[:5])
     for match in re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]{3,}\b", first_lines):
         if match.lower() not in STOP_WORDS:
             add_candidate(match)
 
     return candidates
+
+
+def outline_python_file(file_path: Union[str, Path]) -> List[Dict[str, Any]]:
+    """
+    Parses a Python file with stdlib `ast` and returns a structured outline of
+    all classes, functions, and async functions with 1-based line ranges.
+    """
+    target = Path(file_path)
+    source = target.read_text(encoding="utf-8", errors="replace")
+    tree = ast.parse(source, filename=target.as_posix())
+    entries: List[Dict[str, Any]] = []
+
+    def _visit(node: ast.AST, prefix: str = "") -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                qualname = f"{prefix}.{child.name}" if prefix else child.name
+                entries.append(
+                    {
+                        "name": child.name,
+                        "qualname": qualname,
+                        "kind": type(child).__name__,
+                        "line": child.lineno,
+                        "end_line": getattr(child, "end_lineno", child.lineno),
+                    }
+                )
+                _visit(child, qualname)
+
+    _visit(tree)
+    return entries
+
+
+def _search_with_rg(
+    workspace: Path,
+    pattern: str,
+    *,
+    literal: bool = False,
+    glob: Optional[str] = None,
+    max_hits: int = 40,
+) -> Optional[List[Dict[str, Any]]]:
+    rg_bin = shutil.which("rg")
+    if not rg_bin:
+        return None
+
+    cmd = [rg_bin, "-n", "--no-heading", "--color", "never"]
+    if literal:
+        cmd.append("-F")
+    if glob:
+        cmd.extend(["--glob", glob])
+    for skip in sorted(SKIP_DIRS):
+        cmd.extend(["--glob", f"!{skip}/**"])
+    cmd.extend([pattern, "."])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+    # rg exit codes: 0 = matches, 1 = no matches, 2 = error
+    if proc.returncode not in (0, 1):
+        return None
+
+    hits: List[Dict[str, Any]] = []
+    for raw_line in proc.stdout.splitlines():
+        parts = raw_line.split(":", 2)
+        if len(parts) < 3:
+            continue
+        rel_file = parts[0].replace("\\", "/").lstrip("./")
+        try:
+            lineno = int(parts[1])
+        except ValueError:
+            continue
+        hits.append(
+            {
+                "file": rel_file,
+                "line": lineno,
+                "text": parts[2].strip()[:200],
+                "is_test": _is_test_path(rel_file),
+            }
+        )
+        if len(hits) >= max_hits * 3:
+            break
+    return hits
+
+
+def _search_with_python(
+    workspace: Path,
+    pattern: str,
+    *,
+    literal: bool = False,
+    glob_suffix: Optional[str] = None,
+    max_hits: int = 40,
+) -> List[Dict[str, Any]]:
+    compiled = None
+    if not literal:
+        try:
+            compiled = re.compile(pattern)
+        except re.error:
+            literal = True
+
+    hits: List[Dict[str, Any]] = []
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for fname in sorted(files):
+            if glob_suffix and not fname.endswith(glob_suffix):
+                continue
+            fpath = Path(root) / fname
+            rel_file = fpath.relative_to(workspace).as_posix()
+            try:
+                content = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for idx, line in enumerate(content.splitlines(), 1):
+                matched = (pattern in line) if literal else bool(compiled and compiled.search(line))
+                if matched:
+                    hits.append(
+                        {
+                            "file": rel_file,
+                            "line": idx,
+                            "text": line.strip()[:200],
+                            "is_test": _is_test_path(rel_file),
+                        }
+                    )
+                    if len(hits) >= max_hits * 3:
+                        return hits
+    return hits
+
+
+def search_workspace(
+    workspace: Union[str, Path],
+    pattern: str,
+    *,
+    literal: bool = False,
+    python_only: bool = True,
+    max_hits: int = 35,
+    prefer_rg: bool = True,
+) -> Dict[str, Any]:
+    """
+    Searches a live workspace for pattern, preferring `rg` when available and
+    falling back seamlessly to stdlib os.walk + re when `rg` is absent.
+    Separates implementation hits from test file matches.
+    """
+    ws = Path(workspace).resolve()
+    glob_arg = "*.py" if python_only else None
+    suffix_arg = ".py" if python_only else None
+
+    backend = "python"
+    raw_hits: Optional[List[Dict[str, Any]]] = None
+    if prefer_rg:
+        raw_hits = _search_with_rg(ws, pattern, literal=literal, glob=glob_arg, max_hits=max_hits)
+        if raw_hits is not None:
+            backend = "rg"
+
+    if raw_hits is None:
+        raw_hits = _search_with_python(ws, pattern, literal=literal, glob_suffix=suffix_arg, max_hits=max_hits)
+        backend = "python"
+
+    impl_hits = [h for h in raw_hits if not h["is_test"]][:max_hits]
+    test_files = sorted({h["file"] for h in raw_hits if h["is_test"]})[:max_hits]
+    return {
+        "backend": backend,
+        "pattern": pattern,
+        "impl_hits": impl_hits,
+        "test_files": test_files,
+    }
+
+
+def build_workspace_ast_graph(
+    workspace: Union[str, Path],
+    candidate_files: Optional[List[str]] = None,
+    max_files: int = 200,
+) -> Dict[str, Any]:
+    """
+    Builds a lightweight in-memory AST graph (nodes + 1-hop call edges) for
+    Python files in a live workspace so resolve_nodes_in_graph can rank symbols
+    with BM25/IDF without requiring a precomputed NetworkX JSON artifact.
+    """
+    ws = Path(workspace).resolve()
+    py_files: List[Path] = []
+
+    if candidate_files:
+        for rel in candidate_files:
+            p = ws / rel
+            if p.exists() and p.is_file() and p.suffix == ".py":
+                py_files.append(p)
+    else:
+        for root, dirs, files in os.walk(ws):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            for fname in sorted(files):
+                if fname.endswith(".py"):
+                    py_files.append(Path(root) / fname)
+                    if len(py_files) >= max_files:
+                        break
+            if len(py_files) >= max_files:
+                break
+
+    nodes: List[Dict[str, Any]] = []
+    edges: List[Dict[str, Any]] = []
+    name_to_ids: Dict[str, List[str]] = defaultdict(list)
+    raw_calls: List[Tuple[str, str]] = []
+
+    for fpath in py_files[:max_files]:
+        rel = fpath.relative_to(ws).as_posix()
+        mod_id = rel[:-3].replace("/", ".")
+        try:
+            source = fpath.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(source, filename=rel)
+        except (OSError, SyntaxError):
+            continue
+
+        lines = source.splitlines()
+
+        def _collect(parent: ast.AST, prefix: str) -> None:
+            for child in ast.iter_child_nodes(parent):
+                if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    nid = f"{prefix}.{child.name}"
+                    start = max(child.lineno - 1, 0)
+                    end = getattr(child, "end_lineno", child.lineno)
+                    snippet = "\n".join(lines[start:end])
+                    nodes.append(
+                        {
+                            "id": nid,
+                            "name": child.name,
+                            "file": rel,
+                            "line": child.lineno,
+                            "type": type(child).__name__,
+                            "text": snippet,
+                        }
+                    )
+                    name_to_ids[child.name].append(nid)
+                    for sub in ast.walk(child):
+                        if isinstance(sub, ast.Call):
+                            if isinstance(sub.func, ast.Name):
+                                raw_calls.append((nid, sub.func.id))
+                            elif isinstance(sub.func, ast.Attribute):
+                                raw_calls.append((nid, sub.func.attr))
+                    _collect(child, nid)
+
+        _collect(tree, mod_id)
+
+    for src_id, callee_name in raw_calls:
+        for tgt_id in name_to_ids.get(callee_name, []):
+            if tgt_id != src_id:
+                edges.append({"source": src_id, "target": tgt_id, "type": "calls"})
+
+    return {"nodes": nodes, "edges": edges}
+
+
+def localize_workspace(
+    workspace: Union[str, Path],
+    *,
+    problem: str = "",
+    symbols: Optional[List[str]] = None,
+    top_k: int = 5,
+    prefer_rg: bool = True,
+) -> Dict[str, Any]:
+    """
+    End-to-end live workspace localization combining hybrid search (rg/python)
+    with on-the-fly AST + source-body BM25/IDF ranking.
+    """
+    ws = Path(workspace).resolve()
+    query_syms: List[str] = []
+    if symbols:
+        query_syms.extend(s.strip() for s in symbols if s.strip())
+    if problem:
+        query_syms.extend(extract_candidate_symbols(problem))
+
+    dedup: List[str] = []
+    seen: Set[str] = set()
+    for sym in query_syms:
+        if sym not in seen:
+            seen.add(sym)
+            dedup.append(sym)
+
+    if not dedup:
+        return {"backend": "none", "symbols": [], "resolved": [], "test_files": []}
+
+    # Build a safe batched alternation pattern from top distinctive symbols
+    top_terms = [re.escape(s) for s in dedup[:8] if len(s) >= 2]
+    pattern = "|".join(top_terms)
+    search_res = search_workspace(ws, pattern, literal=False, python_only=True, max_hits=50, prefer_rg=prefer_rg)
+
+    candidate_files = sorted({h["file"] for h in search_res["impl_hits"]})
+    graph = build_workspace_ast_graph(ws, candidate_files=candidate_files or None)
+    resolved = resolve_nodes_in_graph(graph, dedup, top_k=top_k)
+
+    return {
+        "backend": search_res["backend"],
+        "symbols": dedup[:12],
+        "resolved": resolved,
+        "test_files": search_res["test_files"],
+    }
 
 
 def resolve_nodes_in_graph(
@@ -151,13 +482,9 @@ def resolve_nodes_in_graph(
     """
     Hybrid Symbol + Source-Body BM25/TF-IDF Scorer:
       1. Scores nodes[*].id and nodes[*].name with high weight for exact/suffix/module path matches.
-      2. Scores nodes[*].text using rare-token inverse document frequency (IDF) across the graph
-         so if an issue mentions a parameter, decorator, or error string inside a function body,
-         it pinpoints that exact AST node.
+      2. Scores nodes[*].text using rare-token inverse document frequency (IDF) across the graph.
       3. Boosts score of nodes connected via 'calls' edges to other high-scoring candidates (1-hop centrality).
       4. Prioritizes implementation source nodes over test helper nodes.
-
-    Returns top matching nodes with their metadata and 1-hop caller/callee neighbors.
     """
     nodes = graph_data.get("nodes", [])
     edges = graph_data.get("edges", [])
@@ -165,7 +492,6 @@ def resolve_nodes_in_graph(
     if not nodes or not query_symbols:
         return []
 
-    # 1. Build caller/callee adjacency for 1-hop calls
     incoming_calls: Dict[str, List[str]] = defaultdict(list)
     outgoing_calls: Dict[str, List[str]] = defaultdict(list)
 
@@ -178,7 +504,6 @@ def resolve_nodes_in_graph(
                 incoming_calls[tgt].append(src)
                 outgoing_calls[src].append(tgt)
 
-    # 2. Extract query tokens and calculate IDF across node texts
     num_nodes = len(nodes)
     query_tokens: Set[str] = set()
     for s in query_symbols:
@@ -206,16 +531,11 @@ def resolve_nodes_in_graph(
 
     avg_dl = sum(node_lens) / max(num_nodes, 1)
 
-    # Compute IDF for query tokens
     idf: Dict[str, float] = {}
     for qtok in query_tokens:
         df = doc_freq[qtok]
-        if df == 0:
-            idf[qtok] = 0.0
-        else:
-            idf[qtok] = math.log(1.0 + (num_nodes - df + 0.5) / (df + 0.5))
+        idf[qtok] = 0.0 if df == 0 else math.log(1.0 + (num_nodes - df + 0.5) / (df + 0.5))
 
-    # 3. Score nodes: Symbol Matching + Source-Body BM25
     k1 = 1.2
     b = 0.75
     base_scores: Dict[str, float] = {}
@@ -229,45 +549,36 @@ def resolve_nodes_in_graph(
         name_suffix = re.split(r"[.:]", nname)[-1]
 
         symbol_score = 0.0
-
         for sym in query_symbols:
             sym_clean = sym.strip()
             sym_lower = sym_clean.lower()
             sym_suffix = re.split(r"[.:]", sym_clean)[-1]
 
-            # Tier 1: Exact match on id or name
             if sym_clean == nid or sym_clean == nname:
                 symbol_score = max(symbol_score, 1200.0)
-            # Tier 2: Dotted module prefix match
             elif nid.startswith(sym_clean + ".") or nid.startswith(sym_clean + ":") or nid == sym_clean:
                 symbol_score = max(symbol_score, 900.0)
-            # Tier 3: Suffix match
             elif sym_suffix and (sym_suffix == id_suffix or sym_suffix == name_suffix):
                 symbol_score = max(symbol_score, 600.0)
-            # Tier 4: Case-insensitive match
             elif sym_lower == nid_lower or sym_lower == nname_lower:
                 symbol_score = max(symbol_score, 400.0)
             elif sym_suffix and (sym_suffix.lower() == id_suffix.lower() or sym_suffix.lower() == name_suffix.lower()):
                 symbol_score = max(symbol_score, 300.0)
-            # Tier 5: Substring / token containment
             elif len(sym_lower) >= 3 and (sym_lower in nid_lower or sym_lower in nname_lower):
                 ratio = len(sym_lower) / max(len(nid), 1)
                 symbol_score = max(symbol_score, 80.0 + ratio * 80.0)
 
-        # Source-body BM25 on full Python AST node text
         bm25_score = 0.0
         counts = node_tokens_map[idx]
         dl = node_lens[idx]
-
         for qtok, token_idf in idf.items():
             if token_idf <= 0:
                 continue
             tf = counts.get(qtok, 0)
             if tf > 0:
-                tf_norm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (dl / avg_dl)))
+                tf_norm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (dl / max(avg_dl, 1.0))))
                 bm25_score += token_idf * tf_norm * 25.0
 
-        # Exact substring bonus in source text for distinctive multi-char query symbols
         raw_text = node.get("text") or ""
         phrase_bonus = 0.0
         for sym in query_symbols:
@@ -278,7 +589,6 @@ def resolve_nodes_in_graph(
         if total_base > 0:
             base_scores[nid] = total_base
 
-    # 4. 1-hop Graph Centrality Bonus
     final_scores: Dict[str, float] = {}
     for nid, score in base_scores.items():
         centrality_bonus = 0.0
@@ -288,7 +598,6 @@ def resolve_nodes_in_graph(
                 centrality_bonus += 0.15 * base_scores[neighbor]
         final_scores[nid] = score + min(centrality_bonus, 500.0)
 
-    # 5. Sort nodes and prioritize source implementation nodes over tests
     scored_nodes = [(final_scores[str(n.get("id", ""))], n) for n in nodes if str(n.get("id", "")) in final_scores]
     scored_nodes.sort(key=lambda item: (item[0], -len(str(item[1].get("id", "")))), reverse=True)
 
@@ -319,16 +628,13 @@ def resolve_nodes_in_graph(
             "callees": callees,
         }
 
-        # Check if node is a test node
         nfile = (node.get("file") or "").replace("\\", "/").strip().lstrip("/")
         is_test = (
-            nid.startswith("tests.") or
-            nid.startswith("test_") or
-            ".tests." in nid or
-            ".test_" in nid or
-            nfile.startswith("tests/") or
-            "/tests/" in nfile or
-            "test_" in nfile
+            nid.startswith("tests.")
+            or nid.startswith("test_")
+            or ".tests." in nid
+            or ".test_" in nid
+            or _is_test_path(nfile)
         )
 
         if is_test:
@@ -336,13 +642,10 @@ def resolve_nodes_in_graph(
         else:
             impl_results.append(node_entry)
 
-    # Implementation nodes ranked first, followed by test nodes
-    ordered_results = impl_results + test_results
-    return ordered_results[:top_k]
+    return (impl_results + test_results)[:top_k]
 
 
 def _truncate_text(text: str, max_chars: int = 1200, max_lines: int = 25) -> str:
-    """Truncates large source code snippets cleanly."""
     if not text:
         return ""
     lines = text.splitlines()
@@ -384,10 +687,10 @@ def format_surgical_briefing(resolved_nodes: List[Dict[str, Any]]) -> str:
 
         callers_str = ", ".join(f"`{c}`" for c in callers[:4]) if callers else "None"
         if len(callers) > 4:
-            callers_str += f" (+{len(callers)-4} more)"
+            callers_str += f" (+{len(callers) - 4} more)"
         callees_str = ", ".join(f"`{c}`" for c in callees[:4]) if callees else "None"
         if len(callees) > 4:
-            callees_str += f" (+{len(callees)-4} more)"
+            callees_str += f" (+{len(callees) - 4} more)"
 
         lines.append(f"- **Callers (Incoming)**: {callers_str}")
         lines.append(f"- **Callees (Outgoing)**: {callees_str}")
@@ -409,46 +712,104 @@ def format_surgical_briefing(resolved_nodes: List[Dict[str, Any]]) -> str:
     return briefing
 
 
-def main():
-    parser = argparse.ArgumentParser(description="AST Multigraph Navigation Tool for SWE-Gemma 4.")
-    parser.add_argument("--graph", type=str, required=True, help="Path to AST graph JSON file")
-    parser.add_argument("--problem", type=str, default="", help="Problem statement text")
-    parser.add_argument("--symbol", type=str, default="", help="Candidate symbol(s) (comma-separated)")
-    parser.add_argument("--top-k", type=int, default=5, help="Max candidate nodes to return")
-    parser.add_argument("--json", action="store_true", help="Output raw JSON instead of Markdown")
+def _safe_print(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(text.encode("utf-8", errors="replace").decode("ascii", errors="replace"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Hybrid Ripgrep + AST Symbol Navigator for gemma4-dev."
+    )
+    parser.add_argument("--workspace", type=str, default=None, help="Live workspace directory to search/localize.")
+    parser.add_argument("--outline", type=str, default=None, help="Python file path to outline via stdlib AST.")
+    parser.add_argument("--graph", type=str, default=None, help="Path to offline AST graph JSON file.")
+    parser.add_argument("--problem", type=str, default="", help="Problem statement text.")
+    parser.add_argument("--symbol", type=str, default="", help="Candidate symbol(s) (comma-separated).")
+    parser.add_argument("--query", type=str, default="", help="Direct search pattern for live workspace search.")
+    parser.add_argument("--literal", action="store_true", help="Treat --query as literal string (rg -F).")
+    parser.add_argument("--all-files", action="store_true", help="Search all file types instead of only *.py.")
+    parser.add_argument("--top-k", type=int, default=5, help="Max candidate nodes to return.")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON instead of Markdown.")
 
     args = parser.parse_args()
-    graph_path = Path(args.graph)
-    if not graph_path.exists():
-        print(f"Error: Graph file not found: {graph_path}", file=sys.stderr)
+
+    if args.outline:
+        target = Path(args.outline)
+        if not target.exists():
+            print(f"Error: File not found: {target}", file=sys.stderr)
+            sys.exit(1)
+        outline = outline_python_file(target)
+        if args.json:
+            print(json.dumps(outline, indent=2))
+        else:
+            for item in outline:
+                _safe_print(f"{item['line']}-{item['end_line']}: {item['kind']} {item['qualname']}")
+        return
+
+    if args.graph:
+        graph_path = Path(args.graph)
+        if not graph_path.exists():
+            print(f"Error: Graph file not found: {graph_path}", file=sys.stderr)
+            sys.exit(1)
+        with graph_path.open("r", encoding="utf-8") as handle:
+            graph_data = json.load(handle)
+
+        symbols: List[str] = []
+        if args.symbol:
+            symbols.extend([s.strip() for s in args.symbol.split(",") if s.strip()])
+        if args.problem:
+            symbols.extend(extract_candidate_symbols(args.problem))
+
+        dedup_symbols = list(dict.fromkeys(symbols))
+        resolved = resolve_nodes_in_graph(graph_data, dedup_symbols, top_k=args.top_k)
+        if args.json:
+            print(json.dumps(resolved, indent=2))
+        else:
+            _safe_print(format_surgical_briefing(resolved))
+        return
+
+    workspace = Path(args.workspace) if args.workspace else Path.cwd()
+    if not workspace.exists():
+        print(f"Error: Workspace not found: {workspace}", file=sys.stderr)
         sys.exit(1)
 
-    with graph_path.open("r", encoding="utf-8") as f:
-        graph_data = json.load(f)
+    if args.query:
+        res = search_workspace(
+            workspace,
+            args.query,
+            literal=args.literal,
+            python_only=not args.all_files,
+            max_hits=max(args.top_k * 5, 25),
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            _safe_print(f"# Search ({res['backend']}) for `{res['pattern']}`")
+            for hit in res["impl_hits"][: args.top_k * 3]:
+                _safe_print(f"{hit['file']}:{hit['line']}: {hit['text']}")
+            if res["test_files"]:
+                _safe_print("\n## Matching Test Files")
+                for tf in res["test_files"][: args.top_k * 2]:
+                    _safe_print(f"- {tf}")
+        return
 
-    symbols = []
-    if args.symbol:
-        symbols.extend([s.strip() for s in args.symbol.split(",") if s.strip()])
-    if args.problem:
-        symbols.extend(extract_candidate_symbols(args.problem))
+    if args.problem or args.symbol:
+        syms = [s.strip() for s in args.symbol.split(",") if s.strip()] if args.symbol else []
+        loc = localize_workspace(workspace, problem=args.problem, symbols=syms, top_k=args.top_k)
+        if args.json:
+            print(json.dumps(loc, indent=2))
+        else:
+            _safe_print(format_surgical_briefing(loc["resolved"]))
+            if loc["test_files"]:
+                _safe_print("\n### Candidate Test Files")
+                for tf in loc["test_files"][:5]:
+                    _safe_print(f"- `{tf}`")
+        return
 
-    seen = set()
-    dedup_symbols = []
-    for s in symbols:
-        if s not in seen:
-            seen.add(s)
-            dedup_symbols.append(s)
-
-    resolved = resolve_nodes_in_graph(graph_data, dedup_symbols, top_k=args.top_k)
-
-    if args.json:
-        print(json.dumps(resolved, indent=2))
-    else:
-        briefing = format_surgical_briefing(resolved)
-        try:
-            print(briefing)
-        except UnicodeEncodeError:
-            print(briefing.encode("utf-8", errors="replace").decode("ascii", errors="replace"))
+    parser.print_help()
 
 
 if __name__ == "__main__":

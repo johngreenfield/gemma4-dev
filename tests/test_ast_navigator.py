@@ -1,34 +1,66 @@
 """
-Unit tests for the AST Navigator tool (v2 Hybrid AST Scorer).
+Unit tests for scripts/ast_navigator.py (Hybrid Ripgrep + AST Localization).
+Decoupled from archive/competition/fixtures/ using inline graphs and tmp_path workspaces.
 """
 
-import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-if str(REPO_ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from scripts.ast_navigator import (
     extract_candidate_symbols,
     format_surgical_briefing,
+    localize_workspace,
+    outline_python_file,
     resolve_nodes_in_graph,
+    search_workspace,
 )
 
 
-class TestAstNavigator(unittest.TestCase):
-    def setUp(self):
-        self.repo_root = REPO_ROOT
-        self.mock_graph_path = self.repo_root / "fixtures" / "sample_ast_graph.json"
-        with self.mock_graph_path.open("r", encoding="utf-8") as f:
-            self.mock_graph = json.load(f)
+INLINE_MOCK_GRAPH = {
+    "nodes": [
+        {
+            "id": "fastapi.routing:APIRoute",
+            "name": "APIRoute",
+            "file": "fastapi/routing.py",
+            "line": 120,
+            "type": "ClassDef",
+            "text": "class APIRoute(Route):\n    def get_route_handler(self):\n        return handler",
+        },
+        {
+            "id": "fastapi.routing:APIRoute.get_route_handler",
+            "name": "get_route_handler",
+            "file": "fastapi/routing.py",
+            "line": 145,
+            "type": "FunctionDef",
+            "text": "def get_route_handler(self):\n    return _prepare_response_content(self)",
+        },
+        {
+            "id": "app.services:UserService",
+            "name": "UserService",
+            "file": "app/services.py",
+            "line": 10,
+            "type": "ClassDef",
+            "text": "class UserService:\n    def get_user(self, uid):\n        return uid",
+        },
+    ],
+    "edges": [
+        {
+            "source": "fastapi.routing:APIRoute.get_route_handler",
+            "target": "fastapi.routing:APIRoute",
+            "type": "calls",
+        }
+    ],
+}
 
+
+class TestAstNavigator(unittest.TestCase):
     def test_extract_candidate_symbols(self):
-        """Verify extraction of Python identifiers, dotted paths, and file paths."""
         problem = (
             "Fix `APIRoute.get_route_handler` when returning None in "
             "docs_src/tutorial001.py. The issue occurs in _prepare_response_content "
@@ -36,48 +68,49 @@ class TestAstNavigator(unittest.TestCase):
         )
         symbols = extract_candidate_symbols(problem)
 
-        self.assertIn("APIRoute.get_route_handler", symbols)
-        self.assertIn("APIRoute", symbols)
-        self.assertIn("get_route_handler", symbols)
-        self.assertIn("docs_src/tutorial001.py", symbols)
-        self.assertIn("tutorial001", symbols)
-        self.assertIn("_prepare_response_content", symbols)
-        self.assertIn("Depends", symbols)
-        self.assertIn("get_current_user", symbols)
-        self.assertIn("HTTPException", symbols)
+        for expected in [
+            "APIRoute.get_route_handler",
+            "APIRoute",
+            "get_route_handler",
+            "docs_src/tutorial001.py",
+            "tutorial001",
+            "_prepare_response_content",
+            "Depends",
+            "get_current_user",
+            "HTTPException",
+        ]:
+            self.assertIn(expected, symbols)
 
-        # Stop words should not be present
-        self.assertNotIn("the", [s.lower() for s in symbols])
-        self.assertNotIn("when", [s.lower() for s in symbols])
-        self.assertNotIn("in", [s.lower() for s in symbols])
+        lower_syms = [s.lower() for s in symbols]
+        self.assertNotIn("the", lower_syms)
+        self.assertNotIn("when", lower_syms)
+        self.assertNotIn("in", lower_syms)
 
     def test_extract_candidate_symbols_advanced(self):
-        """Verify extraction of backtick assignments, decorators, errors, and parameters."""
         problem = (
             "Fix underscore headers when `convert_underscores=True` in fastapi/routing.py. "
             "Also add support for `@app.vibe()` and handle `NetrcParseError` when "
             "calling `get_proxy(no_proxy='localhost')` with soft_wrap=True."
         )
         symbols = extract_candidate_symbols(problem)
+        for expected in [
+            "convert_underscores=True",
+            "convert_underscores",
+            "fastapi/routing.py",
+            "fastapi.routing",
+            "routing",
+            "@app.vibe",
+            "app.vibe",
+            "vibe",
+            "NetrcParseError",
+            "get_proxy",
+            "soft_wrap",
+            "localhost",
+        ]:
+            self.assertIn(expected, symbols)
 
-        self.assertIn("convert_underscores=True", symbols)
-        self.assertIn("convert_underscores", symbols)
-        self.assertIn("fastapi/routing.py", symbols)
-        self.assertIn("fastapi.routing", symbols)
-        self.assertIn("routing", symbols)
-        self.assertIn("@app.vibe", symbols)
-        self.assertIn("app.vibe", symbols)
-        self.assertIn("vibe", symbols)
-        self.assertIn("NetrcParseError", symbols)
-        self.assertIn("get_proxy", symbols)
-        self.assertIn("soft_wrap", symbols)
-        self.assertIn("localhost", symbols)
-
-    def test_resolve_nodes_mock_graph(self):
-        """Verify 4-tier node resolution and 1-hop calls neighbors on mock graph."""
-        query = ["APIRoute"]
-        resolved = resolve_nodes_in_graph(self.mock_graph, query, top_k=5)
-
+    def test_resolve_nodes_inline_graph(self):
+        resolved = resolve_nodes_in_graph(INLINE_MOCK_GRAPH, ["APIRoute"], top_k=5)
         self.assertGreaterEqual(len(resolved), 1)
         node_ids = [n["id"] for n in resolved]
         self.assertIn("fastapi.routing:APIRoute", node_ids)
@@ -86,7 +119,6 @@ class TestAstNavigator(unittest.TestCase):
         self.assertIn("fastapi.routing:APIRoute.get_route_handler", api_route_node["callers"])
 
     def test_resolve_nodes_hybrid_bm25_source_text(self):
-        """Verify rare-token source text matching identifies node by function body content."""
         custom_graph = {
             "nodes": [
                 {
@@ -107,17 +139,18 @@ class TestAstNavigator(unittest.TestCase):
         self.assertEqual(resolved[0]["id"], "app.utils.request_params_to_args")
 
     def test_resolve_nodes_implementation_priority_over_tests(self):
-        """Verify implementation nodes are ranked before test nodes."""
         graph_with_tests = {
             "nodes": [
                 {
                     "id": "tests.test_routing.test_api_route",
                     "name": "test_api_route",
+                    "file": "tests/test_routing.py",
                     "text": "def test_api_route():\n    assert APIRoute()",
                 },
                 {
                     "id": "fastapi.routing.APIRoute",
                     "name": "APIRoute",
+                    "file": "fastapi/routing.py",
                     "text": "class APIRoute:\n    pass",
                 },
             ],
@@ -129,35 +162,59 @@ class TestAstNavigator(unittest.TestCase):
         self.assertEqual(resolved[1]["id"], "tests.test_routing.test_api_route")
 
     def test_format_surgical_briefing(self):
-        """Verify markdown output constraints and structure."""
-        query = ["APIRoute", "UserService"]
-        resolved = resolve_nodes_in_graph(self.mock_graph, query, top_k=5)
+        resolved = resolve_nodes_in_graph(INLINE_MOCK_GRAPH, ["APIRoute", "UserService"], top_k=5)
         briefing = format_surgical_briefing(resolved)
-
         self.assertIn("## AST Surgical Navigation Briefing", briefing)
         self.assertIn("Callers (Incoming)", briefing)
         self.assertIn("Callees (Outgoing)", briefing)
         self.assertLess(len(briefing.splitlines()), 120)
 
-    def test_real_fastapi_graph_if_present(self):
-        """Fast verification on real competition graph fixture if present."""
-        fixtures_dir = self.repo_root / "fixtures"
-        real_graphs = list(fixtures_dir.glob("fastapi_*.json"))
-        if not real_graphs:
-            self.skipTest("No real fastapi_*.json fixture found on disk.")
+    def test_live_workspace_outline_and_hybrid_localization(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            (ws / "pkg").mkdir()
+            (ws / "tests").mkdir()
 
-        real_graph_path = real_graphs[0]
-        with real_graph_path.open("r", encoding="utf-8") as f:
-            real_graph = json.load(f)
+            mod_file = ws / "pkg" / "headers.py"
+            mod_file.write_text(
+                "class HeaderParser:\n"
+                "    def parse_sse_field(self, value: str) -> str:\n"
+                "        if '\\n' in value:\n"
+                "            raise ValueError('SSE field must be single line')\n"
+                "        return value.strip()\n",
+                encoding="utf-8",
+            )
+            test_file = ws / "tests" / "test_headers.py"
+            test_file.write_text(
+                "from pkg.headers import HeaderParser\n\n"
+                "def test_parse_sse_field():\n"
+                "    assert HeaderParser().parse_sse_field('ok') == 'ok'\n",
+                encoding="utf-8",
+            )
 
-        query = ["fastapi.routing.APIRoute"]
-        resolved = resolve_nodes_in_graph(real_graph, query, top_k=3)
+            # 1. AST outline
+            outline = outline_python_file(mod_file)
+            qualnames = [e["qualname"] for e in outline]
+            self.assertIn("HeaderParser", qualnames)
+            self.assertIn("HeaderParser.parse_sse_field", qualnames)
 
-        self.assertGreater(len(resolved), 0)
-        self.assertEqual(resolved[0]["id"], "fastapi.routing.APIRoute")
-        self.assertIsInstance(resolved[0]["callers"], list)
-        self.assertIsInstance(resolved[0]["callees"], list)
-        self.assertGreater(len(resolved[0]["callers"]), 0)
+            # 2. Pure Python fallback search (prefer_rg=False)
+            search_py = search_workspace(ws, "parse_sse_field", prefer_rg=False)
+            self.assertEqual(search_py["backend"], "python")
+            self.assertEqual(len(search_py["impl_hits"]), 1)
+            self.assertEqual(search_py["impl_hits"][0]["file"], "pkg/headers.py")
+            self.assertIn("tests/test_headers.py", search_py["test_files"])
+
+            # 3. End-to-end live localization
+            loc = localize_workspace(
+                ws,
+                problem="Fix `parse_sse_field` in HeaderParser to reject carriage returns",
+                top_k=3,
+                prefer_rg=False,
+            )
+            self.assertGreaterEqual(len(loc["resolved"]), 1)
+            self.assertEqual(loc["resolved"][0]["file"], "pkg/headers.py")
+            self.assertIn("tests/test_headers.py", loc["test_files"])
 
 
 if __name__ == "__main__":

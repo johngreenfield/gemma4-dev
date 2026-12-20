@@ -1,0 +1,19 @@
+# Exclude competition archive, dev/test files, and local caches from ClawHub publish bundle
+archive/
+tests/
+examples/
+data/
+results/
+submission.zip
+skill-card.md
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.venv/
+.git/
+.gitattributes
+.gitignore
+.kaggle/
+pytest.ini
